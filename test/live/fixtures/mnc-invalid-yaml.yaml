@@ -1,0 +1,16 @@
+# INVALID fixture: resource content is not valid YAML.
+# The validating webhook must reject it at admission time.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-invalid-yaml
+spec:
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: bad
+      content: |
+        a=b
+        : :
+        this is not: valid: yaml: at all

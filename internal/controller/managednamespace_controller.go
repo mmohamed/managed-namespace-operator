@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -38,11 +41,15 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	controllerutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
 	mergemap "github.com/mmohamed/managed-namespace/internal/utils"
+	"github.com/mmohamed/managed-namespace/internal/validation"
 )
 
 // ManagedNamespaceReconciler reconciles a ManagedNamespace object
@@ -55,18 +62,27 @@ type ManagedNamespaceReconciler struct {
 const (
 	// typeAvailableManagedNamespace represents the status of the ManagedNamespace reconciliation
 	typeAvailableManagedNamespace = "Available"
-	// typeProgressingManagedNamespace represents the status used when the ManagedNamespace is being reconciled
-	typeProgressingManagedNamespace = "Progressing"
 	// typeDegradedManagedNamespace represents the status used when the ManagedNamespace has encountered an error
 	typeDegradedManagedNamespace = "Degraded"
 )
 
-var (
-	referredAnnotation                      = "managednamespace.operator.medinvention.io/referred-to"
-	managedNamespaceConfigurationAnnotation = "managednamespace.operator.medinvention.io/managednamespaceconfiguration"
-	managedNamespaceAnnotation              = "managednamespace.operator.medinvention.io/managednamespace"
-	managedNamespaceResourceAnnotation      = "managednamespace.operator.medinvention.io/managednamespaceresource"
+const (
+	annotationPrefix                        = "managednamespace.operator.medinvention.io/"
+	referredAnnotation                      = annotationPrefix + "referred-to"
+	managedNamespaceConfigurationAnnotation = annotationPrefix + "managednamespaceconfiguration"
+	managedNamespaceAnnotation              = annotationPrefix + "managednamespace"
+	managedNamespaceResourceAnnotation      = annotationPrefix + "managednamespaceresource"
+	managedNamespaceCallbackStateAnnotation = annotationPrefix + "callback-state"
+	managedNamespaceFinalizer               = annotationPrefix + "finalizer"
 	targetSlug                              = "__TARGET__"
+)
+
+// Callback execution defaults
+const (
+	defaultCallbackTimeout = 30 * time.Second
+	defaultCallbackRetries = 3
+	callbackBackoffBase    = 1 * time.Second
+	callbackBackoffMax     = 30 * time.Second
 )
 
 // +kubebuilder:rbac:groups=operator.medinvention.io,resources=managednamespaces,verbs=get;list;watch;create;update;patch;delete
@@ -76,6 +92,15 @@ var (
 // +kubebuilder:rbac:groups="",resources=namespaces/status,verbs=get
 
 func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	reconcileTotal.WithLabelValues(controllerManagedNamespace).Inc()
+	res, err := r.reconcile(ctx, req)
+	if err != nil {
+		reconcileErrors.WithLabelValues(controllerManagedNamespace).Inc()
+	}
+	return res, err
+}
+
+func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	log.Info("Starting reconciliation")
 
@@ -90,30 +115,20 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	// Initialize status conditions if not yet present
-	if len(managedNamespace.Status.Conditions) == 0 {
-		meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
-			Type:    typeProgressingManagedNamespace,
-			Status:  metav1.ConditionUnknown,
-			Reason:  "Reconciling",
-			Message: "Starting reconciliation",
-		})
-		if err := r.Status().Update(ctx, &managedNamespace); err != nil {
-			log.Error(err, "Failed to update ManagedNamespace status")
+	// Handle deletion: best-effort cleanup of the associated namespace,
+	// then always remove the finalizer so deletion never gets stuck.
+	if !managedNamespace.DeletionTimestamp.IsZero() {
+		return r.finalize(ctx, &managedNamespace)
+	}
+
+	// Ensure the finalizer is present
+	if !controllerutil.ContainsFinalizer(&managedNamespace, managedNamespaceFinalizer) {
+		controllerutil.AddFinalizer(&managedNamespace, managedNamespaceFinalizer)
+		if err := r.Update(ctx, &managedNamespace); err != nil {
+			log.Error(err, "Failed to add finalizer to ManagedNamespace")
 			return ctrl.Result{}, err
 		}
-		// re-fetch
-		if err := r.Get(ctx, req.NamespacedName, &managedNamespace); err != nil {
-			log.Error(err, "Failed to re-fetch ManagedNamespace")
-			return ctrl.Result{}, err
-		}
-		// last sync time
-		patch := fmt.Appendf(nil, `{"status":{"lastSyncTime":"%s"}}`, time.Now().Format(time.RFC3339))
-		if statusErr := r.Status().Patch(ctx, &managedNamespace, client.RawPatch(types.MergePatchType, patch)); statusErr != nil {
-			log.Error(statusErr, "Failed to update ManagedNamespace status last sync time")
-			return ctrl.Result{}, statusErr
-		}
-		// re-fetch
+		// re-fetch to resynchronize the resource version
 		if err := r.Get(ctx, req.NamespacedName, &managedNamespace); err != nil {
 			log.Error(err, "Failed to re-fetch ManagedNamespace")
 			return ctrl.Result{}, err
@@ -125,10 +140,11 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if apierrors.IsNotFound(err) {
 			log.Info(fmt.Sprintf("Namespace '%s' not found, Creating...", req.Name))
 			// copy annotations from managed namespace
-			annotations := map[string]any{referredAnnotation: req.Name}
-			for k, v := range managedNamespace.ObjectMeta.DeepCopy().Annotations {
+			annotations := map[string]any{}
+			for k, v := range managedNamespace.Annotations {
 				annotations[k] = v
 			}
+			annotations[referredAnnotation] = req.Name
 			ns := &unstructured.Unstructured{}
 			ns.Object = map[string]any{
 				"metadata": map[string]any{
@@ -138,46 +154,28 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				},
 				"spec": map[string]any{},
 			}
+			// Set the GVK and the owner reference before creation so garbage
+			// collection works even if the controller is unavailable right
+			// after creation.
 			ns.SetGroupVersionKind(schema.GroupVersionKind{
 				Kind:    "Namespace",
 				Version: "v1",
 			})
-
-			if err := r.Create(ctx, ns); err != nil {
-				log.Error(err, fmt.Sprintf("Failed to create Namespace '%s' !", req.Name))
-				// Update status condition to reflect the error
-				meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
-					Type:    typeDegradedManagedNamespace,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ReconciliationError",
-					Message: fmt.Sprintf("Failed to create Namespace: %s , %v", req.Name, err),
-				})
-				if statusErr := r.Status().Update(ctx, &managedNamespace); statusErr != nil {
-					log.Error(statusErr, "Failed to update ManagedNamespace status")
-				}
-				return ctrl.Result{}, err
-			}
-			// ref-fetch namespace
-			if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, ns); err != nil {
-				log.Error(err, "Failed to re-fetch namespace")
-				return ctrl.Result{}, err
-			}
-			// Set ownerRef
 			if err := ctrl.SetControllerReference(&managedNamespace, ns, r.Scheme); err != nil {
 				log.Error(err, "Failed to set the OwnerRef on namespace")
 				return ctrl.Result{}, err
 			}
-			if err := r.Update(ctx, ns); err != nil {
-				log.Error(err, "Failed to save the OwnerRef on namespace")
+			if err := r.Create(ctx, ns); err != nil {
+				log.Error(err, fmt.Sprintf("Failed to create Namespace '%s' !", req.Name))
+				// Update status condition to reflect the error
+				if statusErr := r.markDegraded(ctx, &managedNamespace, fmt.Sprintf("Failed to create Namespace: %s, %v", req.Name, err)); statusErr != nil {
+					log.Error(statusErr, "Failed to update ManagedNamespace status")
+				}
 				return ctrl.Result{}, err
 			}
 			// refresh
 			if err := r.Get(ctx, client.ObjectKey{Name: req.Name}, &namespace); err != nil {
 				log.Error(err, "Failed to re-fetch namespace")
-				return ctrl.Result{}, err
-			}
-			if err := r.Get(ctx, req.NamespacedName, &managedNamespace); err != nil {
-				log.Error(err, "Failed to re-fetch ManagedNamespace")
 				return ctrl.Result{}, err
 			}
 		} else {
@@ -197,14 +195,20 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		log.Error(err, "Unable to list ManagedNamespaceConfiguration")
 		return ctrl.Result{}, err
 	}
+	// The informer cache does not guarantee list ordering: sort configurations
+	// by name so that application order (and thus conflict resolution) is
+	// deterministic across reconciliations.
+	slices.SortStableFunc(configurations.Items, func(a, b operatorv1alpha1.ManagedNamespaceConfiguration) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 
 	// copy annotations from managed namespace
 	copyAnnotations := map[string]string{}
-	maps.Copy(copyAnnotations, managedNamespace.ObjectMeta.DeepCopy().Annotations)
+	maps.Copy(copyAnnotations, managedNamespace.Annotations)
 	copyAnnotations[referredAnnotation] = req.Name
 	// copy labels from managed namespace (ignore PSS labels)
 	labels := copyLabels(&managedNamespace)
-	// merge with PSS Label from configurations
+	// merge with PSS labels from active configurations (strictest level wins)
 	maps.Copy(labels, getPSSLabelsFromActivesConfigurations(configurations))
 	namespace.SetLabels(labels)
 	namespace.SetAnnotations(copyAnnotations)
@@ -214,17 +218,14 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	resourcesReady := int32(0)
 	for _, configuration := range configurations.Items {
-		if err := r.ApplyConfiguration(ctx, &managedNamespace, &configuration, &namespace); err != nil {
+		applied, err := r.ApplyConfiguration(ctx, &managedNamespace, &configuration, &namespace)
+		resourcesReady += applied
+		if err != nil {
 			log.Error(err, fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s", configuration.Name))
 			// Update status condition to reflect the error
-			meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
-				Type:    typeDegradedManagedNamespace,
-				Status:  metav1.ConditionFalse,
-				Reason:  "ReconciliationError",
-				Message: fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s, check logs", configuration.Name),
-			})
-			if statusErr := r.Status().Update(ctx, &managedNamespace); statusErr != nil {
+			if statusErr := r.markDegraded(ctx, &managedNamespace, fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s, check logs", configuration.Name)); statusErr != nil {
 				log.Error(statusErr, "Failed to update ManagedNamespace status")
 			}
 			return ctrl.Result{}, err
@@ -232,26 +233,12 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		log.Info(fmt.Sprintf("Configuration '%s' applied to namespace '%s'", configuration.Name, req.Name))
 	}
 
-	meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
-		Type:    typeAvailableManagedNamespace,
-		Status:  metav1.ConditionTrue,
-		Reason:  "Available",
-		Message: "Reconciling done with success",
-	})
-	if err := r.Status().Update(ctx, &managedNamespace); err != nil {
+	// Consolidate the status in a single write: conditions, observed
+	// generation, ready resources count and last sync time.
+	if err := r.updateStatus(ctx, req.NamespacedName, typeAvailableManagedNamespace, "Available",
+		"Reconciling done with success", resourcesReady); err != nil {
 		log.Error(err, "Failed to update ManagedNamespace status")
 		return ctrl.Result{}, err
-	}
-	// re-fetch
-	if err := r.Get(ctx, req.NamespacedName, &managedNamespace); err != nil {
-		log.Error(err, "Failed to re-fetch ManagedNamespace")
-		return ctrl.Result{}, err
-	}
-	// last sync time
-	patch := fmt.Appendf(nil, `{"status":{"lastSyncTime":"%s"}}`, time.Now().Format(time.RFC3339))
-	if statusErr := r.Status().Patch(ctx, &managedNamespace, client.RawPatch(types.MergePatchType, patch)); statusErr != nil {
-		log.Error(statusErr, "Failed to update ManagedNamespace status last sync time")
-		return ctrl.Result{}, statusErr
 	}
 
 	log.Info(fmt.Sprintf("All configuration are applied to namespace '%s'", req.Name))
@@ -259,9 +246,76 @@ func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return ctrl.Result{}, nil
 }
 
+// markDegraded sets the Degraded condition on the ManagedNamespace.
+// Following Kubernetes API conventions, a problem-type condition is True
+// when the problem is present.
+func (r *ManagedNamespaceReconciler) markDegraded(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, message string) error {
+	meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
+		Type:    typeDegradedManagedNamespace,
+		Status:  metav1.ConditionTrue,
+		Reason:  "ReconciliationError",
+		Message: message,
+	})
+	return r.Status().Update(ctx, managedNamespace)
+}
+
+// updateStatus performs a single status write consolidating the Available
+// condition, the observed generation, the ready resources count and the
+// last sync time.
+func (r *ManagedNamespaceReconciler) updateStatus(ctx context.Context, name types.NamespacedName, conditionType, reason, message string, resourcesReady int32) error {
+	// re-fetch to avoid resource version conflicts
+	var managedNamespace operatorv1alpha1.ManagedNamespace
+	if err := r.Get(ctx, name, &managedNamespace); err != nil {
+		return err
+	}
+	meta.SetStatusCondition(&managedNamespace.Status.Conditions, metav1.Condition{
+		Type:    conditionType,
+		Status:  metav1.ConditionTrue,
+		Reason:  reason,
+		Message: message,
+	})
+	// A successful reconciliation clears any stale Degraded condition so the
+	// status does not keep reporting a past error after recovery.
+	meta.RemoveStatusCondition(&managedNamespace.Status.Conditions, typeDegradedManagedNamespace)
+	managedNamespace.Status.ObservedGeneration = managedNamespace.Generation
+	managedNamespace.Status.LastSyncTime = metav1.Now()
+	managedNamespace.Status.ResourcesReady = ptrTo(resourcesReady)
+	return r.Status().Update(ctx, &managedNamespace)
+}
+
+// finalize performs the best-effort cleanup when a ManagedNamespace is deleted.
+func (r *ManagedNamespaceReconciler) finalize(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	log.Info("Running finalization", "name", managedNamespace.Name)
+
+	// Best-effort deletion of the associated namespace. Owner references
+	// already guarantee garbage collection; this makes cleanup immediate
+	// and independent from the garbage collector.
+	ns := &corev1.Namespace{}
+	if err := r.Get(ctx, client.ObjectKey{Name: managedNamespace.Name}, ns); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Error(err, "Failed to get namespace during finalization", "namespace", managedNamespace.Name)
+		}
+	} else if err := r.Delete(ctx, ns); err != nil && !apierrors.IsNotFound(err) {
+		log.Error(err, "Failed to delete namespace during finalization", "namespace", managedNamespace.Name)
+	}
+
+	// Always remove the finalizer so the ManagedNamespace deletion never
+	// gets stuck (even if the namespace cleanup failed).
+	controllerutil.RemoveFinalizer(managedNamespace, managedNamespaceFinalizer)
+	if err := r.Update(ctx, managedNamespace); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return ctrl.Result{}, nil
+		}
+		log.Error(err, "Failed to remove finalizer from ManagedNamespace", "name", managedNamespace.Name)
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, nil
+}
+
 func copyLabels(managedNamespace *operatorv1alpha1.ManagedNamespace) map[string]string {
 	labels := map[string]string{}
-	for k, v := range managedNamespace.ObjectMeta.DeepCopy().Labels {
+	for k, v := range managedNamespace.Labels {
 		if !strings.Contains(k, "pod-security.kubernetes.io") {
 			labels[k] = v
 		}
@@ -269,48 +323,67 @@ func copyLabels(managedNamespace *operatorv1alpha1.ManagedNamespace) map[string]
 	return labels
 }
 
+// getPSSLabelsFromActivesConfigurations merges the Pod Security Standards
+// labels defined in all active (non suspended) configurations. When several
+// configurations define the same PSS category (enforce/audit/warn) with
+// different levels, the strictest level wins. Version labels are applied as
+// defined (last active configuration wins), preserving previous behavior.
 func getPSSLabelsFromActivesConfigurations(configurations operatorv1alpha1.ManagedNamespaceConfigurationList) map[string]string {
 	labels := map[string]string{}
-	for _, configuration := range configurations.Items {
-		if !configuration.Spec.Suspended {
-			if len(configuration.Spec.PSS.Enforce) > 0 {
-				labels["pod-security.kubernetes.io/enforce"] = configuration.Spec.PSS.Enforce
-			}
-			if len(configuration.Spec.PSS.EnforceVersion) > 0 {
-				labels["pod-security.kubernetes.io/enforce-version"] = configuration.Spec.PSS.EnforceVersion
-			}
-			if len(configuration.Spec.PSS.Audit) > 0 {
-				labels["pod-security.kubernetes.io/audit"] = configuration.Spec.PSS.Audit
-			}
-			if len(configuration.Spec.PSS.AuditVersion) > 0 {
-				labels["pod-security.kubernetes.io/audit-version"] = configuration.Spec.PSS.AuditVersion
-			}
-			if len(configuration.Spec.PSS.Warn) > 0 {
-				labels["pod-security.kubernetes.io/warn"] = configuration.Spec.PSS.Warn
-			}
-			if len(configuration.Spec.PSS.WarnVersion) > 0 {
-				labels["pod-security.kubernetes.io/warn-version"] = configuration.Spec.PSS.WarnVersion
-			}
+	bestRank := map[string]int{}
+
+	applyLevel := func(category, level string) {
+		if level == "" {
+			return
 		}
+		rank := validation.PSSLevelRank(level)
+		if rank < 0 {
+			// Unknown levels are rejected by the validating webhook and by
+			// the configuration controller; ignore them here.
+			return
+		}
+		if rank >= bestRank[category] {
+			bestRank[category] = rank
+			labels["pod-security.kubernetes.io/"+category] = level
+		}
+	}
+	applyVersion := func(category, version string) {
+		if version != "" {
+			labels["pod-security.kubernetes.io/"+category+"-version"] = version
+		}
+	}
+
+	for _, configuration := range configurations.Items {
+		if configuration.Spec.Suspended {
+			continue
+		}
+		pss := configuration.Spec.PSS
+		applyLevel("enforce", pss.Enforce)
+		applyLevel("audit", pss.Audit)
+		applyLevel("warn", pss.Warn)
+		applyVersion("enforce", pss.EnforceVersion)
+		applyVersion("audit", pss.AuditVersion)
+		applyVersion("warn", pss.WarnVersion)
 	}
 	return labels
 }
 
-func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace) error {
+func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace) (int32, error) {
 	log := logf.FromContext(ctx)
+	var applied int32
 	// not ressource to apply
 	if configuration.Spec.Suspended {
-		return nil
+		return applied, nil
 	}
 	if len(configuration.Spec.Resources) == 0 {
-		return nil
+		return applied, nil
 	}
 	for _, resource := range configuration.Spec.Resources {
 		type Data map[string]any
 		out := Data{}
 		if err := yaml.Unmarshal([]byte(strings.ReplaceAll(resource.Content, targetSlug, namespace.Name)), &out); err != nil {
 			log.Error(err, fmt.Sprintf("Unable to decode YAML content of resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-			return err
+			return applied, err
 		}
 		rs := &unstructured.Unstructured{}
 		rs.SetGroupVersionKind(schema.GroupVersionKind{
@@ -330,26 +403,30 @@ func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, man
 		if err := r.Get(ctx, rsSelector, rs); err != nil {
 			if !apierrors.IsNotFound(err) {
 				log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return err
+				return applied, err
 			} else {
 				newOne = true
 			}
 		}
 		// found, check management
 		if !newOne {
-			annotations := rs.Object["metadata"].(map[string]any)["annotations"]
+			// Safely extract the annotations: a resource may legitimately have
+			// no metadata.annotations, which must be treated as unmanaged
+			// instead of panicking on a nil interface conversion.
+			metadata, _ := rs.Object["metadata"].(map[string]any)
+			annotations, _ := metadata["annotations"].(map[string]any)
 			unmanaged := false
 
-			managedNamespaceConfigurationAnnotationContent, ok := annotations.(map[string]any)[managedNamespaceConfigurationAnnotation]
+			managedNamespaceConfigurationAnnotationContent, ok := annotations[managedNamespaceConfigurationAnnotation]
 			unmanaged = !ok || managedNamespaceConfigurationAnnotationContent != configuration.Name
-			managedNamespaceAnnotationContent, ok := annotations.(map[string]any)[managedNamespaceAnnotation]
+			managedNamespaceAnnotationContent, ok := annotations[managedNamespaceAnnotation]
 			unmanaged = unmanaged || !ok || managedNamespaceAnnotationContent != namespace.Name
-			managedNamespaceResourceAnnotationContent, ok := annotations.(map[string]any)[managedNamespaceResourceAnnotation]
+			managedNamespaceResourceAnnotationContent, ok := annotations[managedNamespaceResourceAnnotation]
 			unmanaged = unmanaged || !ok || managedNamespaceResourceAnnotationContent != fmt.Sprintf("%s/%s/%s", resource.Resource.ApiVersion, resource.Resource.Kind, resource.Resource.Name)
 
 			if unmanaged {
 				log.Error(nil, fmt.Sprintf("Unmanaged resource %s of configuration %s already found !", resource.Resource.Name, configuration.Name))
-				return fmt.Errorf("unmanaged resource %s of configuration %s already found", resource.Resource.Name, configuration.Name)
+				return applied, fmt.Errorf("unmanaged resource %s of configuration %s already found", resource.Resource.Name, configuration.Name)
 			}
 		} else {
 			rs.Object = map[string]any{
@@ -376,7 +453,7 @@ func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, man
 		// Set ownerRef
 		if err := ctrl.SetControllerReference(managedNamespace, rs, r.Scheme); err != nil {
 			log.Error(err, fmt.Sprintf("Failed to set the OwnerRef on resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-			return err
+			return applied, err
 		}
 
 		rs.SetGroupVersionKind(schema.GroupVersionKind{
@@ -387,7 +464,7 @@ func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, man
 		if newOne {
 			if err := r.Create(ctx, rs); err != nil {
 				log.Error(err, fmt.Sprintf("Unable to create resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return err
+				return applied, err
 			}
 		} else {
 			originalRS := &unstructured.Unstructured{}
@@ -398,34 +475,122 @@ func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, man
 			if err := r.Get(ctx, rsSelector, originalRS); err != nil {
 				if !apierrors.IsNotFound(err) {
 					log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s for updating", resource.Resource.Name, configuration.Name))
-					return err
+					return applied, err
 				}
 			}
 			originalRS.Object = mergemap.Merge(originalRS.Object, rs.Object)
 			if err := r.Update(ctx, originalRS); err != nil {
 				log.Error(err, fmt.Sprintf("Unable to update resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return err
+				return applied, err
 			}
 		}
+		applied++
 	}
 	// callbacks
-	for _, callback := range configuration.Spec.Callbacks {
-		if err := ExecuteCallback(ctx, &callback, configuration, namespace); err != nil {
+	for i, callback := range configuration.Spec.Callbacks {
+		if err := r.ExecuteCallback(ctx, managedNamespace, &callback, configuration, namespace, i); err != nil {
+			return applied, err
+		}
+	}
+	return applied, nil
+}
+
+// callbackStateAnnotationKey returns the annotation key used to store the
+// fingerprint of a callback definition on the ManagedNamespace.
+func callbackStateAnnotationKey(configurationName string, index int) string {
+	return fmt.Sprintf("%s-%s-%d", managedNamespaceCallbackStateAnnotation, configurationName, index)
+}
+
+// callbackFingerprint returns a stable fingerprint (sha256 hex) of a callback
+// definition, used to detect changes when OnlyOnChange is enabled.
+func callbackFingerprint(callback *operatorv1alpha1.Callbacks) (string, error) {
+	data, err := json.Marshal(callback)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// ExecuteCallback executes a single callback with timeout, retries and
+// optional change detection (OnlyOnChange). When OnlyOnChange is enabled, the
+// callback is skipped if its definition fingerprint matches the one stored in
+// the ManagedNamespace annotations.
+func (r *ManagedNamespaceReconciler) ExecuteCallback(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, callback *operatorv1alpha1.Callbacks, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace, index int) error {
+	log := logf.FromContext(ctx)
+
+	fingerprint, err := callbackFingerprint(callback)
+	if err != nil {
+		log.Error(err, "Failed to compute callback fingerprint")
+		return err
+	}
+
+	// Change detection: skip when the callback definition did not change.
+	if callback.OnlyOnChange {
+		if stored, ok := managedNamespace.Annotations[callbackStateAnnotationKey(configuration.Name, index)]; ok && stored == fingerprint {
+			log.Info("Skipping unchanged callback", "uri", callback.URI, "configuration", configuration.Name)
+			return nil
+		}
+	}
+
+	// execute with retries and exponential backoff
+	attempts := defaultCallbackRetries + 1
+	if callback.Retries != nil {
+		attempts = int(*callback.Retries) + 1
+	}
+	backoff := callbackBackoffBase
+	var lastErr error
+	for attempt := range attempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+			if backoff < callbackBackoffMax {
+				backoff *= 2
+			}
+		}
+		lastErr = r.doCallbackRequest(ctx, callback, namespace)
+		if lastErr == nil {
+			break
+		}
+		log.Error(lastErr, "Callback failed", "uri", callback.URI, "configuration", configuration.Name, "attempt", attempt+1, "of", attempts)
+	}
+	if lastErr != nil {
+		callbackErrorsTotal.WithLabelValues(controllerManagedNamespace).Inc()
+		return lastErr
+	}
+	callbacksTotal.WithLabelValues("success").Inc()
+
+	// Record the fingerprint so future reconciliations can skip this callback.
+	if callback.OnlyOnChange {
+		patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:%q}}}`, callbackStateAnnotationKey(configuration.Name, index), fingerprint)
+		if err := r.Patch(ctx, managedNamespace, client.RawPatch(types.MergePatchType, patch)); err != nil {
+			log.Error(err, "Failed to record callback fingerprint on ManagedNamespace")
 			return err
 		}
 	}
 	return nil
 }
 
-func ExecuteCallback(ctx context.Context, callback *operatorv1alpha1.Callbacks, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace) error {
-	log := logf.FromContext(ctx)
+// doCallbackRequest performs a single callback HTTP request.
+func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, callback *operatorv1alpha1.Callbacks, namespace *corev1.Namespace) error {
+	// timeout configuration
+	timeout := defaultCallbackTimeout
+	if callback.Timeout != "" {
+		if d, err := time.ParseDuration(callback.Timeout); err == nil && d > 0 {
+			timeout = d
+		}
+	}
 	// init http client
-	callbaclClient := &http.Client{}
+	callbaclClient := &http.Client{Timeout: timeout}
 	// ssl config
 	if len(callback.CACert) > 0 {
 		caCertPool := x509.NewCertPool()
 		caCertPool.AppendCertsFromPEM([]byte(callback.CACert))
 		callbaclClient = &http.Client{
+			Timeout: timeout,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{
 					RootCAs: caCertPool,
@@ -439,9 +604,8 @@ func ExecuteCallback(ctx context.Context, callback *operatorv1alpha1.Callbacks, 
 		method = callback.Method
 	}
 	uri := strings.ReplaceAll(callback.URI, targetSlug, namespace.Name)
-	request, err := http.NewRequest(method, uri, nil)
+	request, err := http.NewRequestWithContext(ctx, method, uri, nil)
 	if err != nil {
-		log.Error(err, fmt.Sprintf("Failed creating callback request of %s of configuration %s", uri, configuration.Name))
 		return err
 	}
 	// http headers
@@ -451,17 +615,21 @@ func ExecuteCallback(ctx context.Context, callback *operatorv1alpha1.Callbacks, 
 	// execute
 	response, err := callbaclClient.Do(request)
 	if err != nil {
-		log.Error(err, fmt.Sprintf("Failed callback of %s of configuration %s", uri, configuration.Name))
 		return err
 	}
+	defer func() {
+		_ = response.Body.Close()
+	}()
 	// check status code
 	if (len(callback.SuccessCodes) == 0 && (response.StatusCode < 200 || response.StatusCode > 299)) || (len(callback.SuccessCodes) > 0 && !slices.Contains(callback.SuccessCodes, response.StatusCode)) {
-		statusCodeError := fmt.Errorf("error response code %d of callback of %s of configuration %s", response.StatusCode, uri, configuration.Name)
-		log.Error(statusCodeError, fmt.Sprintf("Error response code %d of callback of %s of configuration %s", response.StatusCode, uri, configuration.Name))
-		return statusCodeError
+		return fmt.Errorf("error response code %d of callback of %s", response.StatusCode, uri)
 	}
-	log.Info(fmt.Sprintf("Success callback of %s of configuration %s with response code %d", uri, configuration.Name, response.StatusCode))
 	return nil
+}
+
+// ptrTo is a small helper to take a pointer on an int32 value.
+func ptrTo(v int32) *int32 {
+	return &v
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -469,7 +637,25 @@ func (r *ManagedNamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&operatorv1alpha1.ManagedNamespace{}).
 		WithEventFilter(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{}, predicate.LabelChangedPredicate{})).
-		Named("managednamespace").
+		Named(controllerManagedNamespace).
 		Owns(&corev1.Namespace{}).
+		// Configurations apply cluster-wide: any change to a
+		// ManagedNamespaceConfiguration must re-reconcile every
+		// ManagedNamespace so existing namespaces converge.
+		Watches(&operatorv1alpha1.ManagedNamespaceConfiguration{}, handler.EnqueueRequestsFromMapFunc(r.mapConfigurationsToNamespaces)).
 		Complete(r)
+}
+
+// mapConfigurationsToNamespaces maps any ManagedNamespaceConfiguration event to
+// a reconcile request for every ManagedNamespace instance.
+func (r *ManagedNamespaceReconciler) mapConfigurationsToNamespaces(ctx context.Context, _ client.Object) []reconcile.Request {
+	var managedNamespaces operatorv1alpha1.ManagedNamespaceList
+	if err := r.List(ctx, &managedNamespaces); err != nil {
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(managedNamespaces.Items))
+	for i := range managedNamespaces.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&managedNamespaces.Items[i])})
+	}
+	return requests
 }

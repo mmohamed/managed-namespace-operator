@@ -7,15 +7,44 @@ metadata:
   name: managednamespaceconfiguration-sample
 spec:
   resources:
-    - resource: 
+    # Every managed resource is created with the name "<name>-<mn-name>"
+    # (the suffix prevents collisions between ManagedNamespaces).
+    # The __TARGET__ placeholder in content is replaced by the ManagedNamespace
+    # name (see managednamespace.yaml sample).
+    - resource:
         kind: RoleBinding
         apiVersion: rbac.authorization.k8s.io/v1
-        name: admin-rolebiding
+        name: managed-resources
       content: |
         roleRef:
-            kind: ClusterRole
-            name: cluster-admin
-            apiGroup: rbac.authorization.k8s.io
+          kind: ClusterRole
+          name: managed-namespace-manager-role
+          apiGroup: rbac.authorization.k8s.io
         subjects:
-            - kind: Group
-              name: project-group
+          - kind: Group
+            name: project-group
+    # Cluster-scoped resource (clusterresource: true): created once per
+    # ManagedNamespace, outside any namespace.
+    - resource:
+        kind: ClusterRole
+        apiVersion: rbac.authorization.k8s.io/v1
+        name: managed-project-resources
+        clusterresource: true
+      content: |
+        rules:
+          - apiGroups: [""]
+            resources: ["configmaps"]
+            verbs: ["get", "list"]
+  callbacks:
+    # Callbacks fire on every reconciliation by default. Use onlyOnChange to
+    # limit them to definition changes, timeout/retries to control the HTTP
+    # request behaviour (defaults: 30s timeout, 3 retries with backoff).
+    # A callback failure marks the ManagedNamespace Degraded until the
+    # endpoint answers successfully. Replace the URI with a reachable one.
+    - uri: http://callback.example.svc.cluster.local:8080/namespace
+      method: POST
+      timeout: 10s
+      retries: 3
+      onlyOnChange: false
+  pssconfiguration:
+    enforce: restricted

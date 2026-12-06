@@ -37,6 +37,7 @@ import (
 
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
 	"github.com/mmohamed/managed-namespace/internal/controller"
+	webhookv1alpha1 "github.com/mmohamed/managed-namespace/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -192,6 +193,13 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ManagedNamespaceConfiguration")
 		os.Exit(1)
+	}
+	// nolint:goconst
+	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
+		if err := webhookv1alpha1.SetupManagedNamespaceConfigurationWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "ManagedNamespaceConfiguration")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

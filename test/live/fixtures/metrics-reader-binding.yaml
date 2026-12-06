@@ -1,0 +1,18 @@
+# Grants the controller-manager service account access to its own metrics
+# endpoint (nonResourceURLs /metrics). The kubebuilder scaffold defines the
+# metrics-reader ClusterRole but binds nobody by default; this binding lets the
+# live test suite scrape the endpoint with the manager's own token.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: managed-namespace-metrics-reader-binding
+  labels:
+    app.kubernetes.io/part-of: managed-namespace-live-tests
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: managed-namespace-metrics-reader
+subjects:
+  - kind: ServiceAccount
+    name: managed-namespace-controller-manager
+    namespace: managed-namespace-system

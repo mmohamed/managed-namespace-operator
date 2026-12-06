@@ -94,6 +94,14 @@ metrics:
   # Metrics server port
   port: 8443
 
+## Webhook server configuration.
+## The validating webhook rejects invalid ManagedNamespaceConfiguration objects.
+## Requires cert-manager (certManager.enable=true) for certificate management.
+webhook:
+  enable: true
+  # Port the webhook server listens on (controller-runtime default)
+  port: 9443
+
 ## Cert-manager integration for TLS certificates.
 ## Required for webhook certificates and metrics endpoint certificates.
 ##

@@ -41,6 +41,17 @@ type ManagedNamespaceStatus struct {
 
 	// +optional
 	LastSyncTime metav1.Time `json:"lastSyncTime"`
+
+	// ObservedGeneration represents the .metadata.generation that the
+	// controller observed when generating this status.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// ResourcesReady is the number of resources successfully applied by the
+	// controller for this ManagedNamespace, out of the total number of
+	// resources defined in the active ManagedNamespaceConfigurations.
+	// +optional
+	ResourcesReady *int32 `json:"resourcesReady,omitempty"`
 }
 
 // +kubebuilder:object:root=true

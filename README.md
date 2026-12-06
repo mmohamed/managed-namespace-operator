@@ -9,9 +9,9 @@ The operator continuously enforces these access rules and can automatically reco
 
 ## Concept and configuration
 
-### How it's work
+### How it works
 When a cluster administrator grants a user permission to manage `ManagedNamespace` resources, a `Namespace` with the same name will be created for each `ManagedNamespace` created by the user having also a copy of all annotations and labels. Additionally, the controller will create all resources defined by the administrator through `ManagedNamespaceConfiguration` resources and will execute all callbacks during every reconciliation process.
-In case of, the new created resources need to be linked to the target namespace, a slug `__TARGET__` can be used in resources content and callback URI / HTTP Header value, the it will to be replaced with target `ManagedNamespace`
+In case of, the new created resources need to be linked to the target namespace, a slug `__TARGET__` can be used in resources content and callback URI / HTTP Header value, then it will be replaced with the target `ManagedNamespace` name.
 
 ```yaml
 kind: ManagedNamespace
@@ -26,7 +26,37 @@ metadata:
 
 ### Configuration
 
+A `ManagedNamespaceConfiguration` is a cluster-scoped resource that describes what should be
+provisioned in **every** `ManagedNamespace`:
+
+| Field | Description |
+|---|---|
+| `spec.suspended` | When `true`, the configuration is ignored by the controllers. The configuration controller also sets it to `true` automatically when the configuration is invalid (invalid YAML content or invalid PSS level). |
+| `spec.pssconfiguration` | Pod Security Standards levels (`enforce`, `audit`, `warn` + versions) applied as labels on the managed namespaces. When several active configurations define the same category, **the strictest level wins** (`restricted` > `baseline` > `privileged`). |
+| `spec.resources` | List of arbitrary Kubernetes resources to create/update in (or across) namespaces. Content is YAML; the name of each managed resource is suffixed with the target namespace name (`<name>-<namespace>`). Resources not carrying the operator management annotations are rejected to prevent adoption of foreign resources. |
+| `spec.callbacks` | List of HTTP callbacks executed during reconciliation (see below). |
+
+The configuration is validated twice with the same rules:
+1. At admission time by a **validating webhook** (invalid objects are rejected with a clear field error).
+2. At reconciliation time by the controller, which additionally auto-suspends invalid configurations instead of failing forever.
+
+### Callback fields
+
+Callbacks support timeouts, retries and change detection:
+
+| Field | Default | Description |
+|---|---|---|
+| `uri` | – | Target URL. The `__TARGET__` slug is replaced with the namespace name. Scheme must be `http` or `https` (enforced by the webhook). |
+| `method` | `GET` | HTTP method. |
+| `successcodes` | 2xx | List of accepted response status codes. |
+| `headers` | – | Static HTTP headers (`__TARGET__` supported in values). |
+| `cacert` | – | Custom PEM certificate(s) used to verify the server TLS certificate. |
+| `timeout` | `30s` | Maximum duration of a single request (Go duration string). |
+| `retries` | `3` | Number of retry attempts on failure, with exponential backoff (1s, 2s, 4s, capped at 30s). |
+| `onlyOnChange` | `false` | When `true`, the callback is executed only when its definition changed since the last successful execution (a fingerprint is recorded on the `ManagedNamespace`), instead of on every reconciliation. |
+
 ## Resources
+
 Resources example : A new RoleBinding will be created within each new `ManagedNamespace`, and a copy of the ConfigMap (mn-configmap-xxx) will be created in the default namespace for each `ManagedNamespace`. This also works with cluster-wide resources.
 
 ```yaml
@@ -69,6 +99,7 @@ spec:
 
 ## Callbacks
 Callbacks example : For each reconciliation process of a `ManagedNamespace`, a callback will be executed.
+See the [Callback fields](#callback-fields) table for `timeout`, `retries` and `onlyOnChange` options.
 
 ```yaml
 kind: ManagedNamespaceConfiguration
@@ -80,6 +111,9 @@ spec:
         - uri: "https://www.google.com?target=__TARGET__"
           method: "GET"
           successcodes: [200, 201]
+          timeout: "10s"
+          retries: 3
+          onlyOnChange: false
           headers:
             - name: CUSTOM_HTTP_HEADER
               value: custom-http-header-value
@@ -89,6 +123,47 @@ spec:
             -----BEGIN CERTIFICATE-----
             xxxxxxxxxxxxxxxxxxxxxx
 ```
+
+## Status, deletion and observability
+
+### Status fields
+Both CRDs expose:
+- `status.conditions`: `Available=True` when the resource is reconciled
+  successfully; `Degraded=True` when a reconciliation error occurred (Kubernetes
+  convention: a problem-type condition is `True` when the problem is present).
+  The stale `Degraded` condition is removed once the error is resolved.
+- `status.lastSyncTime`
+- `status.observedGeneration`
+
+`ManagedNamespace` additionally exposes `status.resourcesReady`, the number of
+resources successfully applied for that namespace.
+
+### Deletion and finalizer
+Each `ManagedNamespace` is protected by the finalizer
+`managednamespace.operator.medinvention.io/finalizer`. When the CR is deleted,
+the controller performs a best-effort deletion of the associated `Namespace`
+and then removes the finalizer, so deletion never gets stuck. Managed resources
+are also garbage collected through owner references.
+
+> **WARNING**: uninstalling the operator while `ManagedNamespace` resources
+> exist leaves their finalizer in place; remove the finalizer manually if the
+> operator will not be reinstalled.
+
+### Validation webhook
+A validating webhook rejects invalid `ManagedNamespaceConfiguration` objects at
+admission time (invalid YAML content, invalid PSS levels, invalid callback URI
+scheme, invalid CA certificate...). It is enabled by default; set the
+`ENABLE_WEBHOOKS=false` environment variable on the manager to disable it
+(also uninstall the `config/webhook` resources, otherwise admission requests
+would fail against the absent webhook server).
+
+### Metrics
+The operator exports the following metrics on the controller-runtime metrics
+endpoint (enabled via `--metrics-bind-address`):
+- `managednamespace_reconcile_total{controller}`
+- `managednamespace_reconcile_errors_total{controller}`
+- `managednamespace_callbacks_total{controller}`
+- `managednamespace_callbacks_errors_total{controller}`
 
 ## Usage helm chart
 
@@ -103,6 +178,7 @@ helm upgrade --install managed-namespace dist/chart \
 ```
 
 > **NOTE**: If you encounter RBAC errors, you may need to grant the `managed-namespace-controller-manager` service account the necessary permissions to allow the controller to install all resources defined in `ManagedNamespaceConfiguration` resources.
+> A baseline least-privilege ClusterRole is provided in [docs/least-privilege-rbac.yaml](docs/least-privilege-rbac.yaml); adapt it to the resource types used in your configurations. As a last resort:
 ```sh
 cat <<EOF | kubectl apply -f -
 apiVersion: rbac.authorization.k8s.io/v1
@@ -165,6 +241,20 @@ make undeploy
 ```
 
 **NOTE:** Run `make help` for more information on all potential `make` targets
+
+### Live tests
+
+An end-to-end test suite runs the operator against a real cluster (e.g. Docker
+Desktop) and verifies every behavior live: webhook admission, namespace
+lifecycle, resource application, PSS strictest-wins, callbacks (retries,
+timeouts, only-once), propagation, finalizers and metrics.
+
+```sh
+make test-live   # or: ./test/live/run-tests.sh
+```
+
+See [test/live/README.md](test/live/README.md) for prerequisites and the
+covered scenarios.
 
 More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
 
