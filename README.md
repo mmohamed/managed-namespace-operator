@@ -10,8 +10,8 @@ The operator continuously enforces these access rules and can automatically reco
 ## Concept and configuration
 
 ### How it works
-When a cluster administrator grants a user permission to manage `ManagedNamespace` resources, a `Namespace` with the same name will be created for each `ManagedNamespace` created by the user having also a copy of all annotations and labels. Additionally, the controller will create all resources defined by the administrator through `ManagedNamespaceConfiguration` resources and will execute all callbacks during every reconciliation process.
-In case of, the new created resources need to be linked to the target namespace, a slug `__TARGET__` can be used in resources content and callback URI / HTTP Header value, then it will be replaced with the target `ManagedNamespace` name.
+When a cluster administrator grants a user permission to manage `ManagedNamespace` resources, a `Namespace` with the same name is created for each `ManagedNamespace` created by the user, including a copy of all its annotations and labels. Additionally, the controller creates all resources defined through `ManagedNamespaceConfiguration` resources and executes all callbacks during every reconciliation process.
+When newly created resources need to be linked to the target namespace, a `__TARGET__` slug can be used in resource content and callback URI / HTTP header values; it is then replaced with the target `ManagedNamespace` name.
 
 ```yaml
 kind: ManagedNamespace
@@ -31,7 +31,7 @@ provisioned in **every** `ManagedNamespace`:
 
 | Field | Description |
 |---|---|
-| `spec.suspended` | When `true`, the configuration is ignored by the controllers. The configuration controller also sets it to `true` automatically when the configuration is invalid (invalid YAML content or invalid PSS level). |
+| `spec.suspended` | When `true`, the configuration is ignored by the controllers. The configuration controller also sets it to `true` automatically when the configuration is invalid (invalid YAML content, invalid PSS level, invalid callback URI or CA certificate). |
 | `spec.pssconfiguration` | Pod Security Standards levels (`enforce`, `audit`, `warn` + versions) applied as labels on the managed namespaces. When several active configurations define the same category, **the strictest level wins** (`restricted` > `baseline` > `privileged`). |
 | `spec.resources` | List of arbitrary Kubernetes resources to create/update in (or across) namespaces. Content is YAML; the name of each managed resource is suffixed with the target namespace name (`<name>-<namespace>`). Resources not carrying the operator management annotations are rejected to prevent adoption of foreign resources. |
 | `spec.callbacks` | List of HTTP callbacks executed during reconciliation (see below). |
@@ -152,37 +152,26 @@ are also garbage collected through owner references.
 ### Validation webhook
 A validating webhook rejects invalid `ManagedNamespaceConfiguration` objects at
 admission time (invalid YAML content, invalid PSS levels, invalid callback URI
-scheme, invalid CA certificate...). It is enabled by default; set the
-`ENABLE_WEBHOOKS=false` environment variable on the manager to disable it
-(also uninstall the `config/webhook` resources, otherwise admission requests
+scheme, invalid CA certificate...). It is enabled by default (`webhook.enable=true`
+in the chart); set the `ENABLE_WEBHOOKS=false` environment variable on the manager
+to disable it (also uninstall the webhook resources, otherwise admission requests
 would fail against the absent webhook server).
 
 The webhook server needs TLS certificates. Two modes are supported:
 
-- **With cert-manager** (recommended for production/HA): pass
-  `--webhook-cert-path` pointing at the certificate directory (the Helm chart
-  does this when `certManager.enable=true`; cert-manager issues the serving
-  certificate and its cainjector fills the `caBundle`).
-- **Self-signed (no cert-manager required)**: when no certificate path is
-  provided, the manager generates its own CA and serving certificate in memory,
-  serves the webhook with it, and a dedicated controller (`webhookcabundle`)
-  injects the CA into the `caBundle` of its
-  `ValidatingWebhookConfiguration`. The operator is then fully functional
-  without cert-manager. Note: this mode requires a **single manager replica**
-  (each replica would otherwise generate a different CA); use cert-manager for
-  high availability.
-
-**TLS certificates**: the webhook server needs a certificate. Two modes:
-- **cert-manager** (recommended for HA): set `certManager.enable=true` (chart)
-  or apply `config/certmanager` (kustomize). The serving certificate comes from
-  a `Certificate` CR and cert-manager's cainjector fills the `caBundle`.
-- **self-signed** (default in the chart, no cert-manager required): when no
-  certificate path is configured (`--webhook-cert-path` empty), the manager
-  generates its own CA at startup, serves the webhook with it and injects the
-  `caBundle` into its `ValidatingWebhookConfiguration`. Admission works
-  identically; the CA is regenerated at every manager start. **Limitation**:
-  run a single manager replica in this mode (each replica would generate a
-  different CA); use cert-manager for high availability.
+- **With cert-manager** (recommended for production/HA): set
+  `certManager.enable=true` in the chart (or apply `config/certmanager` with
+  kustomize). The serving certificate comes from a `Certificate` CR and
+  cert-manager's cainjector fills the `caBundle`. Multiple manager replicas are
+  safe in this mode.
+- **Self-signed** (chart default, no cert-manager required): when no certificate
+  path is provided (`--webhook-cert-path` empty), the manager generates its own
+  ECDSA P-256 CA at startup, serves the webhook with it, and a dedicated
+  controller (`webhookcabundle`) injects the CA into the `caBundle` of its
+  `ValidatingWebhookConfiguration`. Admission works identically; the CA is
+  regenerated at every manager start. **Limitation**: run a single manager
+  replica in this mode (each replica would generate a different CA); use
+  cert-manager for high availability.
 
 ### Metrics
 The operator exports the following metrics on the controller-runtime metrics
@@ -226,7 +215,7 @@ EOF
 ## Usage from source
 
 ### Prerequisites
-- go version v1.24.6+
+- go version v1.25+
 - docker version 17.03+.
 - kubectl version v1.11.3+.
 - Access to a Kubernetes v1.11.3+ cluster.
