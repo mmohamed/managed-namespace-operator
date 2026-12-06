@@ -1,111 +1,109 @@
 # Live test suite
 
-Suite de tests **de bout en bout** qui déploie réellement l'opérateur sur un
-cluster Kubernetes accessible (par défaut le contexte kubectl courant, par
-exemple `docker-desktop`) et vérifie tous les comportements observables en
-production. Contrairement aux tests unitaires (envtest), cette suite valide la
-chaîne complète : admission webhook (+ certificats cert-manager), RBAC réel,
-réconciliation, callbacks HTTP réels, métriques et garbage collection.
+**End-to-end** test suite that deploys the operator on a reachable Kubernetes
+cluster (by default the current kubectl context, e.g. `docker-desktop`) and
+verifies every behavior observable in production. Unlike the unit tests
+(envtest), this suite validates the full chain: admission webhook (+ certificate
+management), real RBAC, reconciliation, real HTTP callbacks, metrics and garbage
+collection.
 
-## Arborescence
+## Layout
 
 ```
 test/live/
-├── README.md                  ← ce fichier
-├── run-tests.sh               ← lanceur automatisé (32 assertions)
-├── fixtures/                  ← YAML de test (un fichier par scénario)
-│   ├── callback-sink.yaml     ← serveur HTTP de test (compteur/flaky/timeout)
+├── README.md                  ← this file
+├── run-tests.sh               ← automated runner (32 assertions)
+├── fixtures/                  ← test YAML (one file per scenario)
+│   ├── callback-sink.yaml     ← test HTTP server (counter/flaky/timeout)
 │   ├── metrics-reader-binding.yaml
 │   ├── mn-basic.yaml
 │   ├── mnc-basic.yaml         ← RoleBinding + ConfigMap (__TARGET__) + ClusterRole + callback
-│   ├── mnc-invalid-yaml.yaml  ← rejeté par le webhook
-│   ├── mnc-invalid-pss.yaml   ← rejeté par le webhook
-│   ├── mnc-invalid-uri.yaml   ← rejeté par le webhook
-│   ├── mnc-pss-conflict.yaml  ← test strictest-wins
-│   ├── mnc-propagation.yaml   ← propagation MNC → MN existant
-│   ├── mnc-suspended.yaml     ← configuration suspendue ignorée
+│   ├── mnc-invalid-yaml.yaml  ← rejected by the webhook
+│   ├── mnc-invalid-pss.yaml   ← rejected by the webhook
+│   ├── mnc-invalid-uri.yaml   ← rejected by the webhook
+│   ├── mnc-pss-conflict.yaml  ← strictest-wins test
+│   ├── mnc-propagation.yaml   ← MNC → existing MN propagation
+│   ├── mnc-suspended.yaml     ← suspended configuration ignored
 │   ├── mnc-callback-only-once.yaml
 │   ├── mnc-callback-flaky.yaml
 │   ├── mnc-callback-fail.yaml
 │   ├── mnc-callback-timeout.yaml
 │   ├── mnc-unmanaged.yaml + unmanaged-clusterrole.yaml
-│   └── sink/                  ← source du serveur de test (main.go, Dockerfile)
+│   └── sink/                  ← test server source (main.go, Dockerfile)
 ```
 
-## Prérequis
+## Prerequisites
 
-1. Un cluster joignable (`kubectl config current-context` — ex. `docker-desktop`).
-   > ⚠️ La suite crée/supprime des ressources **cluster-scoped** (ManagedNamespace,
-   > ClusterRoleBindings…). Utilisez un cluster de test dédié, pas un cluster de production.
-2. L'opérateur déployé :
+1. A reachable cluster (`kubectl config current-context` — e.g. `docker-desktop`).
+   > ⚠️ The suite creates/deletes **cluster-scoped** resources (ManagedNamespace,
+   > ClusterRoleBindings…). Use a dedicated test cluster, not a production one.
+2. The operator deployed:
    ```sh
    docker build -t medinvention/managed-namespace:dev .
    make deploy IMG=medinvention/managed-namespace:dev
    ```
-3. cert-manager installé (**optionnel** — l'opérateur fonctionne sans : en
-   l'absence de `--webhook-cert-path`, il génère sa propre CA auto-signée et
-   injecte le `caBundle` de son ValidatingWebhookConfiguration. Le scaffold
-   `config/default` (kustomize) l'exige pour le certificat du webhook) :
+3. cert-manager installed (**optional** — the operator works without it: when
+   `--webhook-cert-path` is empty, it generates its own self-signed CA and
+   injects the `caBundle` of its ValidatingWebhookConfiguration. The
+   `config/default` (kustomize) scaffold requires it for the webhook
+   certificate):
    ```sh
    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.20.0/cert-manager.yaml
    kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=240s
    ```
-4. Docker (pour rebuilder l'image du `callback-sink` ; optionnel si l'image
-   `mn-callback-sink:live` existe déjà).
+4. Docker (to rebuild the `callback-sink` image; optional if the
+   `mn-callback-sink:live` image already exists).
 
-## Exécution
+## Running
 
 ```sh
-./test/live/run-tests.sh                      # contexte kubectl courant
+./test/live/run-tests.sh                      # current kubectl context
 KUBE_CONTEXT=docker-desktop ./test/live/run-tests.sh
-# ou:
+# or:
 make test-live
 ```
 
-Le lanceur est **idempotent** : il nettoie l'état résiduel entre les phases
-(`delete_all_mns`) et rebuilde l'image du sink si docker est disponible.
-Code de sortie non nul si un scénario échoue ; récapitulatif PASS/FAIL en fin
-de run.
+The runner is **idempotent**: it cleans up residual state between phases
+(`delete_all_mns`) and rebuilds the sink image if docker is available.
+Non-zero exit code if a scenario fails; PASS/FAIL summary at the end of the run.
 
-## Scénarios couverts
+## Covered scenarios
 
-| Phase | Scénarios vérifiés |
+| Phase | Verified scenarios |
 |---|---|
-| 1 | Serveur de callbacks + client curl déployés |
-| 2 | **Webhook d'admission** : rejet du YAML invalide, du niveau PSS invalide, du schéma d'URI non-HTTP ; acceptation d'une config valide |
-| 3 | **Cycle de vie** : MN → Available ; Namespace créé avec annotations/labels propagés ; finalizer ; **PSS strictest-wins** ; RoleBinding/ClusterRole/ConfigMap managés ; substitution `__TARGET__` ; ownerReferences ; config `suspended` ignorée |
-| 4 | **Propagation** : un MNC créé *après* le MN se propage aux namespaces existants (vérifie le `Watches` MNC→MN) |
-| 5 | **Callbacks** : `onlyOnChange` (1 appel, stable après re-réconciliations) ; retries sur endpoint instable ; échec → condition `Degraded` ; **récupération** → `Available` + `Degraded` purgée ; timeout client respecté |
-| 6 | **Ressource non gérée** : un ClusterRole étrange (sans annotations de gestion) décluche `Degraded` au lieu d'être adopté |
-| 7 | **Suppression** : finalizer → Namespace supprimé ; ressources managées GC via ownerReferences |
-| 8 | **Métriques** : `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposées (port-forward + token SA) |
+| 1 | Callback server + curl client pod deployed |
+| 2 | **Admission webhook**: rejects invalid YAML, invalid PSS level, non-HTTP URI scheme; accepts a valid configuration |
+| 3 | **Lifecycle**: MN → Available ; Namespace created with propagated annotations/labels ; finalizer ; **PSS strictest-wins** ; managed RoleBinding/ClusterRole/ConfigMap ; `__TARGET__` substitution ; ownerReferences ; `suspended` configuration ignored |
+| 4 | **Propagation**: an MNC created *after* the MN propagates to existing namespaces (exercises the MNC→MN `Watches`) |
+| 5 | **Callbacks**: `onlyOnChange` (1 call, stable after re-reconciliations) ; retries against a flaky endpoint ; failure → `Degraded` condition ; **recovery** → `Available` + `Degraded` removed ; client timeout honored |
+| 6 | **Unmanaged resource**: a foreign ClusterRole (without management annotations) triggers `Degraded` instead of being adopted |
+| 7 | **Deletion**: finalizer → Namespace deleted ; managed resources GC'd via ownerReferences |
+| 8 | **Metrics**: `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposed (port-forward + SA token) |
 
-## Comportements observés pendant les tests live (à connaître)
+## Behaviors observed during live tests (good to know)
 
-1. **Prévention d'escalade RBAC** : le SA du manager ne peut pas *créer* un
-   RoleBinding/ClusterRole accordant des permissions qu'il ne détient pas.
-   Les fixtures utilisent donc des rôles que le SA détient
-   (`managed-namespace-manager-role`, règles sur `configmaps`). En production,
-   voir [docs/least-privilege-rbac.yaml](../../docs/least-privilege-rbac.yaml).
-2. **Ordre de liste non déterministe** : le cache informer ne garantit pas
-   l'ordre du `List` des MNC. L'opérateur trie désormais par nom
-   (`slices.SortStableFunc`) pour un ordre d'application déterministe.
-3. **Backoff exponentiel** : un callback en échec permanent provoque un
-   backoff exponentiel (comportement standard controller-runtime). La
-   suppression de la cause (le MNC fautif) rétablit la réconciliation — la
-   phase 5c vérifie cette récupération.
-4. **Sémantique des callbacks** : sans `onlyOnChange`, un callback est
-   exécuté à **chaque réconciliation** (y compris les réconciliations
-   déclenchées par les événements sur le Namespace possédé). C'est le
-   comportement documenté ; `onlyOnChange: true` ne déclenche le callback
-   qu'au changement de définition.
+1. **RBAC escalation prevention**: the manager service account cannot *create* a
+   RoleBinding/ClusterRole granting permissions it does not hold itself.
+   The fixtures therefore use roles the SA already holds
+   (`managed-namespace-manager-role`, rules on `configmaps`). In production,
+   see [docs/least-privilege-rbac.yaml](../../docs/least-privilege-rbac.yaml).
+2. **Nondeterministic list order**: the informer cache does not guarantee the
+   order of the MNC `List`. The operator now sorts by name
+   (`slices.SortStableFunc`) for a deterministic application order.
+3. **Exponential backoff**: a permanently failing callback causes exponential
+   backoff (standard controller-runtime behavior). Removing the cause (the faulty
+   MNC) restores reconciliation — phase 5c verifies this recovery.
+4. **Callback semantics**: without `onlyOnChange`, a callback is executed on
+   **every reconciliation** (including reconciliations triggered by events on
+   the owned Namespace). This is the documented behavior; `onlyOnChange: true`
+   only triggers the callback when the definition changes.
 
-## Nettoyage
+## Cleanup
 
 ```sh
 kubectl delete mn --all 2>/dev/null
 kubectl delete pod -n managed-namespace-system mn-sink-client --ignore-not-found
-make undeploy                      # retire l'opérateur
-helm uninstall managed-namespace -n managed-namespace-system  # si chart helm
-kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download/v1.20.0/cert-manager.yaml  # si besoin
+make undeploy                      # removes the operator
+helm uninstall managed-namespace -n managed-namespace-system  # if deployed via helm chart
+kubectl delete -f https://github.com/cert-manager/cert-manager/releases/download/v1.20.0/cert-manager.yaml  # if needed
 ```
