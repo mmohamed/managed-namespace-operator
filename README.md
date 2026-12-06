@@ -157,6 +157,33 @@ scheme, invalid CA certificate...). It is enabled by default; set the
 (also uninstall the `config/webhook` resources, otherwise admission requests
 would fail against the absent webhook server).
 
+The webhook server needs TLS certificates. Two modes are supported:
+
+- **With cert-manager** (recommended for production/HA): pass
+  `--webhook-cert-path` pointing at the certificate directory (the Helm chart
+  does this when `certManager.enable=true`; cert-manager issues the serving
+  certificate and its cainjector fills the `caBundle`).
+- **Self-signed (no cert-manager required)**: when no certificate path is
+  provided, the manager generates its own CA and serving certificate in memory,
+  serves the webhook with it, and a dedicated controller (`webhookcabundle`)
+  injects the CA into the `caBundle` of its
+  `ValidatingWebhookConfiguration`. The operator is then fully functional
+  without cert-manager. Note: this mode requires a **single manager replica**
+  (each replica would otherwise generate a different CA); use cert-manager for
+  high availability.
+
+**TLS certificates**: the webhook server needs a certificate. Two modes:
+- **cert-manager** (recommended for HA): set `certManager.enable=true` (chart)
+  or apply `config/certmanager` (kustomize). The serving certificate comes from
+  a `Certificate` CR and cert-manager's cainjector fills the `caBundle`.
+- **self-signed** (default in the chart, no cert-manager required): when no
+  certificate path is configured (`--webhook-cert-path` empty), the manager
+  generates its own CA at startup, serves the webhook with it and injects the
+  `caBundle` into its `ValidatingWebhookConfiguration`. Admission works
+  identically; the CA is regenerated at every manager start. **Limitation**:
+  run a single manager replica in this mode (each replica would generate a
+  different CA); use cert-manager for high availability.
+
 ### Metrics
 The operator exports the following metrics on the controller-runtime metrics
 endpoint (enabled via `--metrics-bind-address`):

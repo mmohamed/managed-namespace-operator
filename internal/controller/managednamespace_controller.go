@@ -561,7 +561,7 @@ func (r *ManagedNamespaceReconciler) ExecuteCallback(ctx context.Context, manage
 		callbackErrorsTotal.WithLabelValues(controllerManagedNamespace).Inc()
 		return lastErr
 	}
-	callbacksTotal.WithLabelValues("success").Inc()
+	callbacksTotal.WithLabelValues(controllerManagedNamespace).Inc()
 
 	// Record the fingerprint so future reconciliations can skip this callback.
 	if callback.OnlyOnChange {

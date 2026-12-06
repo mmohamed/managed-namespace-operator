@@ -587,6 +587,16 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - operator.medinvention.io
   resources:
   - managednamespaceconfigurations
@@ -757,7 +767,7 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: controller:latest
+        image: medinvention/managed-namespace:0.2.0
         livenessProbe:
           httpGet:
             path: /healthz

@@ -96,7 +96,10 @@ metrics:
 
 ## Webhook server configuration.
 ## The validating webhook rejects invalid ManagedNamespaceConfiguration objects.
-## Requires cert-manager (certManager.enable=true) for certificate management.
+## Works with or without cert-manager: when certManager.enable=false, the
+## manager generates a self-signed CA at startup and injects its caBundle into
+## the ValidatingWebhookConfiguration (single replica only; use cert-manager
+## for high availability).
 webhook:
   enable: true
   # Port the webhook server listens on (controller-runtime default)

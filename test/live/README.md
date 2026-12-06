@@ -42,8 +42,10 @@ test/live/
    docker build -t medinvention/managed-namespace:dev .
    make deploy IMG=medinvention/managed-namespace:dev
    ```
-3. cert-manager installé (le scaffold `config/default` l'exige pour le certificat
-   du webhook) :
+3. cert-manager installé (**optionnel** — l'opérateur fonctionne sans : en
+   l'absence de `--webhook-cert-path`, il génère sa propre CA auto-signée et
+   injecte le `caBundle` de son ValidatingWebhookConfiguration. Le scaffold
+   `config/default` (kustomize) l'exige pour le certificat du webhook) :
    ```sh
    kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.20.0/cert-manager.yaml
    kubectl wait --for=condition=Available deployment --all -n cert-manager --timeout=240s

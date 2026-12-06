@@ -34,6 +34,13 @@ rules:
 - apiGroups: ["rbac.authorization.k8s.io"]
   resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# Required only in self-signed webhook mode (no cert-manager): the manager
+# injects its own CA bundle into its ValidatingWebhookConfiguration. With
+# cert-manager, cert-manager's cainjector owns the caBundle and this rule can
+# be removed.
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingwebhookconfigurations"]
+  verbs: ["get", "list", "watch", "update", "patch"]
 # Uncomment and adapt for workloads provisioned in managed namespaces
 # - apiGroups: ["apps"]
 #   resources: ["deployments", "statefulsets", "daemonsets"]
