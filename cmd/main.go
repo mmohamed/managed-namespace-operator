@@ -197,9 +197,12 @@ func main() {
 	}
 
 	if err := (&controller.ManagedNamespaceReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor("managednamespace-controller"),
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		// GetEventRecorderFor uses the old (deprecated) events API; the new
+		// GetEventRecorder API changes the recorder interface. Keep the old
+		// API here, as controller-runtime itself does internally.
+		Recorder: mgr.GetEventRecorderFor("managednamespace-controller"), //nolint:staticcheck
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ManagedNamespace")
 		os.Exit(1)
