@@ -35,6 +35,20 @@ spec:
           - apiGroups: [""]
             resources: ["configmaps"]
             verbs: ["get", "list"]
+    # Best-effort resource: ignoreOnError makes apply errors non-fatal for this
+    # resource only. The error is logged, a Warning event (ResourceIgnored) is
+    # emitted on the ManagedNamespace, its status stays Available and the
+    # resource is retried every minute. Useful when the resource type (e.g. a
+    # CRD) is installed later on. Defaults to false: any apply error then marks
+    # the ManagedNamespace Degraded.
+    # - resource:
+    #     kind: Widget
+    #     apiVersion: acme.example.com/v1
+    #     name: managed-widget
+    #   ignoreOnError: true
+    #   content: |
+    #     data:
+    #       kind: widget-__TARGET__
   callbacks:
     # Callbacks fire on every reconciliation by default. Use onlyOnChange to
     # limit them to definition changes, timeout/retries to control the HTTP

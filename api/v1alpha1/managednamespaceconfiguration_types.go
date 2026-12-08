@@ -38,6 +38,13 @@ type Resources struct {
 	Resource Resource `json:"resource"`
 	// +required
 	Content string `json:"content"`
+	// IgnoreOnError indicates that errors encountered while applying this
+	// resource are logged and ignored: the ManagedNamespace status stays
+	// Available, a Warning event is emitted on it, and the resource is
+	// retried at the next requeue (~1 minute). Defaults to false: any apply
+	// error fails the reconciliation and marks the ManagedNamespace Degraded.
+	// +optional
+	IgnoreOnError bool `json:"ignoreOnError,omitempty"`
 }
 
 // Resource defines the managed resource.

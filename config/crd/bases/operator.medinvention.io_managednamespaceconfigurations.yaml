@@ -116,6 +116,14 @@ spec:
                   properties:
                     content:
                       type: string
+                    ignoreOnError:
+                      description: |-
+                        IgnoreOnError indicates that errors encountered while applying this
+                        resource are logged and ignored: the ManagedNamespace status stays
+                        Available, a Warning event is emitted on it, and the resource is
+                        retried at the next requeue (~1 minute). Defaults to false: any apply
+                        error fails the reconciliation and marks the ManagedNamespace Degraded.
+                      type: boolean
                     resource:
                       description: Resource defines the managed resource.
                       properties:

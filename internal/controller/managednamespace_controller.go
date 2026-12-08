@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	controllerutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -55,7 +56,8 @@ import (
 // ManagedNamespaceReconciler reconciles a ManagedNamespace object
 type ManagedNamespaceReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder record.EventRecorder
 }
 
 // Definitions to manage status conditions
@@ -85,11 +87,18 @@ const (
 	callbackBackoffMax     = 30 * time.Second
 )
 
+// ignoreRetryDelay is the delay after which the controller re-reconciles a
+// ManagedNamespace when at least one resource was ignored thanks to
+// ignoreOnError, so that the resource is retried (and applied as soon as its
+// type becomes available in the cluster).
+const ignoreRetryDelay = 1 * time.Minute
+
 // +kubebuilder:rbac:groups=operator.medinvention.io,resources=managednamespaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=operator.medinvention.io,resources=managednamespaces/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=operator.medinvention.io,resources=managednamespaces/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces/status,verbs=get
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *ManagedNamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	reconcileTotal.WithLabelValues(controllerManagedNamespace).Inc()
@@ -219,9 +228,11 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	resourcesReady := int32(0)
+	ignoredResources := int32(0)
 	for _, configuration := range configurations.Items {
-		applied, err := r.ApplyConfiguration(ctx, &managedNamespace, &configuration, &namespace)
+		applied, ignored, err := r.ApplyConfiguration(ctx, &managedNamespace, &configuration, &namespace)
 		resourcesReady += applied
+		ignoredResources += ignored
 		if err != nil {
 			log.Error(err, fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s", configuration.Name))
 			// Update status condition to reflect the error
@@ -242,6 +253,15 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	log.Info(fmt.Sprintf("All configuration are applied to namespace '%s'", req.Name))
+
+	if ignoredResources > 0 {
+		// At least one resource was ignored thanks to ignoreOnError: retry at
+		// the next requeue so that it is applied as soon as its type becomes
+		// available in the cluster (e.g. the CRD is installed later on).
+		log.Info("Some resources could not be applied and were ignored per ignoreOnError; requeuing",
+			"namespace", req.Name, "ignored", ignoredResources)
+		return ctrl.Result{RequeueAfter: ignoreRetryDelay}, nil
+	}
 
 	return ctrl.Result{}, nil
 }
@@ -368,131 +388,157 @@ func getPSSLabelsFromActivesConfigurations(configurations operatorv1alpha1.Manag
 	return labels
 }
 
-func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace) (int32, error) {
+// ApplyConfiguration applies the resources and callbacks of a configuration to
+// the target namespace. It returns the number of resources successfully
+// applied, the number of resources ignored thanks to ignoreOnError, and the
+// first error encountered, if any.
+func (r *ManagedNamespaceReconciler) ApplyConfiguration(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace) (int32, int32, error) {
 	log := logf.FromContext(ctx)
-	var applied int32
+	var applied, ignored int32
 	// not ressource to apply
 	if configuration.Spec.Suspended {
-		return applied, nil
-	}
-	if len(configuration.Spec.Resources) == 0 {
-		return applied, nil
+		return applied, ignored, nil
 	}
 	for _, resource := range configuration.Spec.Resources {
-		type Data map[string]any
-		out := Data{}
-		if err := yaml.Unmarshal([]byte(strings.ReplaceAll(resource.Content, targetSlug, namespace.Name)), &out); err != nil {
-			log.Error(err, fmt.Sprintf("Unable to decode YAML content of resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-			return applied, err
-		}
-		rs := &unstructured.Unstructured{}
-		rs.SetGroupVersionKind(schema.GroupVersionKind{
-			Kind:    resource.Resource.Kind,
-			Version: resource.Resource.ApiVersion,
-		})
-
-		rsName := fmt.Sprintf("%s-%s", resource.Resource.Name, namespace.Name)
-		rsSelector := client.ObjectKey{Namespace: namespace.Name, Name: rsName}
-		if len(resource.Resource.Namespace) > 0 {
-			rsSelector = client.ObjectKey{Namespace: resource.Resource.Namespace, Name: rsName}
-		} else if resource.Resource.ClusterResource {
-			rsSelector = client.ObjectKey{Name: rsName}
-		}
-		newOne := false
-		// check if exist
-		if err := r.Get(ctx, rsSelector, rs); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return applied, err
-			} else {
-				newOne = true
-			}
-		}
-		// found, check management
-		if !newOne {
-			// Safely extract the annotations: a resource may legitimately have
-			// no metadata.annotations, which must be treated as unmanaged
-			// instead of panicking on a nil interface conversion.
-			metadata, _ := rs.Object["metadata"].(map[string]any)
-			annotations, _ := metadata["annotations"].(map[string]any)
-			unmanaged := false
-
-			managedNamespaceConfigurationAnnotationContent, ok := annotations[managedNamespaceConfigurationAnnotation]
-			unmanaged = !ok || managedNamespaceConfigurationAnnotationContent != configuration.Name
-			managedNamespaceAnnotationContent, ok := annotations[managedNamespaceAnnotation]
-			unmanaged = unmanaged || !ok || managedNamespaceAnnotationContent != namespace.Name
-			managedNamespaceResourceAnnotationContent, ok := annotations[managedNamespaceResourceAnnotation]
-			unmanaged = unmanaged || !ok || managedNamespaceResourceAnnotationContent != fmt.Sprintf("%s/%s/%s", resource.Resource.ApiVersion, resource.Resource.Kind, resource.Resource.Name)
-
-			if unmanaged {
-				log.Error(nil, fmt.Sprintf("Unmanaged resource %s of configuration %s already found !", resource.Resource.Name, configuration.Name))
-				return applied, fmt.Errorf("unmanaged resource %s of configuration %s already found", resource.Resource.Name, configuration.Name)
-			}
-		} else {
-			rs.Object = map[string]any{
-				"metadata": map[string]any{
-					"name": rsName,
-					"annotations": map[string]any{
-						managedNamespaceConfigurationAnnotation: configuration.Name,
-						managedNamespaceAnnotation:              namespace.Name,
-						managedNamespaceResourceAnnotation:      fmt.Sprintf("%s/%s/%s", resource.Resource.ApiVersion, resource.Resource.Kind, resource.Resource.Name),
-					},
-				},
-			}
-		}
-
-		rs.Object = mergemap.Merge(rs.Object, out)
-
-		// set namespace
-		if len(resource.Resource.Namespace) > 0 {
-			rs.Object["metadata"].(map[string]any)["namespace"] = resource.Resource.Namespace
-		} else if !resource.Resource.ClusterResource {
-			rs.Object["metadata"].(map[string]any)["namespace"] = namespace.Name
-		}
-
-		// Set ownerRef
-		if err := ctrl.SetControllerReference(managedNamespace, rs, r.Scheme); err != nil {
-			log.Error(err, fmt.Sprintf("Failed to set the OwnerRef on resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-			return applied, err
-		}
-
-		rs.SetGroupVersionKind(schema.GroupVersionKind{
-			Kind:    resource.Resource.Kind,
-			Version: resource.Resource.ApiVersion,
-		})
-
-		if newOne {
-			if err := r.Create(ctx, rs); err != nil {
-				log.Error(err, fmt.Sprintf("Unable to create resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return applied, err
-			}
-		} else {
-			originalRS := &unstructured.Unstructured{}
-			originalRS.SetGroupVersionKind(schema.GroupVersionKind{
-				Kind:    resource.Resource.Kind,
-				Version: resource.Resource.ApiVersion,
-			})
-			if err := r.Get(ctx, rsSelector, originalRS); err != nil {
-				if !apierrors.IsNotFound(err) {
-					log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s for updating", resource.Resource.Name, configuration.Name))
-					return applied, err
+		if err := r.applyResource(ctx, managedNamespace, configuration, namespace, &resource); err != nil {
+			if resource.IgnoreOnError {
+				log.Error(err, "Could not apply resource; ignored per ignoreOnError",
+					"resource", resource.Resource.Name,
+					"kind", resource.Resource.Kind,
+					"configuration", configuration.Name,
+					"namespace", namespace.Name)
+				if r.Recorder != nil {
+					r.Recorder.Eventf(managedNamespace, corev1.EventTypeWarning, "ResourceIgnored",
+						"Ignored error applying resource %s (%s) of configuration %s: %v",
+						resource.Resource.Name, resource.Resource.Kind, configuration.Name, err)
 				}
+				ignored++
+				continue
 			}
-			originalRS.Object = mergemap.Merge(originalRS.Object, rs.Object)
-			if err := r.Update(ctx, originalRS); err != nil {
-				log.Error(err, fmt.Sprintf("Unable to update resource %s of configuration %s", resource.Resource.Name, configuration.Name))
-				return applied, err
-			}
+			return applied, ignored, err
 		}
 		applied++
 	}
 	// callbacks
 	for i, callback := range configuration.Spec.Callbacks {
 		if err := r.ExecuteCallback(ctx, managedNamespace, &callback, configuration, namespace, i); err != nil {
-			return applied, err
+			return applied, ignored, err
 		}
 	}
-	return applied, nil
+	return applied, ignored, nil
+}
+
+// applyResource applies a single managed resource of a configuration to the
+// target namespace. Any error encountered while decoding, checking, creating
+// or updating the resource is returned to the caller.
+func (r *ManagedNamespaceReconciler) applyResource(ctx context.Context, managedNamespace *operatorv1alpha1.ManagedNamespace, configuration *operatorv1alpha1.ManagedNamespaceConfiguration, namespace *corev1.Namespace, resource *operatorv1alpha1.Resources) error {
+	log := logf.FromContext(ctx)
+	type Data map[string]any
+	out := Data{}
+	if err := yaml.Unmarshal([]byte(strings.ReplaceAll(resource.Content, targetSlug, namespace.Name)), &out); err != nil {
+		log.Error(err, fmt.Sprintf("Unable to decode YAML content of resource %s of configuration %s", resource.Resource.Name, configuration.Name))
+		return err
+	}
+	rs := &unstructured.Unstructured{}
+	rs.SetGroupVersionKind(schema.GroupVersionKind{
+		Kind:    resource.Resource.Kind,
+		Version: resource.Resource.ApiVersion,
+	})
+
+	rsName := fmt.Sprintf("%s-%s", resource.Resource.Name, namespace.Name)
+	rsSelector := client.ObjectKey{Namespace: namespace.Name, Name: rsName}
+	if len(resource.Resource.Namespace) > 0 {
+		rsSelector = client.ObjectKey{Namespace: resource.Resource.Namespace, Name: rsName}
+	} else if resource.Resource.ClusterResource {
+		rsSelector = client.ObjectKey{Name: rsName}
+	}
+	newOne := false
+	// check if exist
+	if err := r.Get(ctx, rsSelector, rs); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s", resource.Resource.Name, configuration.Name))
+			return err
+		} else {
+			newOne = true
+		}
+	}
+	// found, check management
+	if !newOne {
+		// Safely extract the annotations: a resource may legitimately have
+		// no metadata.annotations, which must be treated as unmanaged
+		// instead of panicking on a nil interface conversion.
+		metadata, _ := rs.Object["metadata"].(map[string]any)
+		annotations, _ := metadata["annotations"].(map[string]any)
+		unmanaged := false
+
+		managedNamespaceConfigurationAnnotationContent, ok := annotations[managedNamespaceConfigurationAnnotation]
+		unmanaged = !ok || managedNamespaceConfigurationAnnotationContent != configuration.Name
+		managedNamespaceAnnotationContent, ok := annotations[managedNamespaceAnnotation]
+		unmanaged = unmanaged || !ok || managedNamespaceAnnotationContent != namespace.Name
+		managedNamespaceResourceAnnotationContent, ok := annotations[managedNamespaceResourceAnnotation]
+		unmanaged = unmanaged || !ok || managedNamespaceResourceAnnotationContent != fmt.Sprintf("%s/%s/%s", resource.Resource.ApiVersion, resource.Resource.Kind, resource.Resource.Name)
+
+		if unmanaged {
+			log.Error(nil, fmt.Sprintf("Unmanaged resource %s of configuration %s already found !", resource.Resource.Name, configuration.Name))
+			return fmt.Errorf("unmanaged resource %s of configuration %s already found", resource.Resource.Name, configuration.Name)
+		}
+	} else {
+		rs.Object = map[string]any{
+			"metadata": map[string]any{
+				"name": rsName,
+				"annotations": map[string]any{
+					managedNamespaceConfigurationAnnotation: configuration.Name,
+					managedNamespaceAnnotation:              namespace.Name,
+					managedNamespaceResourceAnnotation:      fmt.Sprintf("%s/%s/%s", resource.Resource.ApiVersion, resource.Resource.Kind, resource.Resource.Name),
+				},
+			},
+		}
+	}
+
+	rs.Object = mergemap.Merge(rs.Object, out)
+
+	// set namespace
+	if len(resource.Resource.Namespace) > 0 {
+		rs.Object["metadata"].(map[string]any)["namespace"] = resource.Resource.Namespace
+	} else if !resource.Resource.ClusterResource {
+		rs.Object["metadata"].(map[string]any)["namespace"] = namespace.Name
+	}
+
+	// Set ownerRef
+	if err := ctrl.SetControllerReference(managedNamespace, rs, r.Scheme); err != nil {
+		log.Error(err, fmt.Sprintf("Failed to set the OwnerRef on resource %s of configuration %s", resource.Resource.Name, configuration.Name))
+		return err
+	}
+
+	rs.SetGroupVersionKind(schema.GroupVersionKind{
+		Kind:    resource.Resource.Kind,
+		Version: resource.Resource.ApiVersion,
+	})
+
+	if newOne {
+		if err := r.Create(ctx, rs); err != nil {
+			log.Error(err, fmt.Sprintf("Unable to create resource %s of configuration %s", resource.Resource.Name, configuration.Name))
+			return err
+		}
+	} else {
+		originalRS := &unstructured.Unstructured{}
+		originalRS.SetGroupVersionKind(schema.GroupVersionKind{
+			Kind:    resource.Resource.Kind,
+			Version: resource.Resource.ApiVersion,
+		})
+		if err := r.Get(ctx, rsSelector, originalRS); err != nil {
+			if !apierrors.IsNotFound(err) {
+				log.Error(err, fmt.Sprintf("Unable to get resource %s of configuration %s for updating", resource.Resource.Name, configuration.Name))
+				return err
+			}
+		}
+		originalRS.Object = mergemap.Merge(originalRS.Object, rs.Object)
+		if err := r.Update(ctx, originalRS); err != nil {
+			log.Error(err, fmt.Sprintf("Unable to update resource %s of configuration %s", resource.Resource.Name, configuration.Name))
+			return err
+		}
+	}
+	return nil
 }
 
 // callbackStateAnnotationKey returns the annotation key used to store the

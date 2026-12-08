@@ -33,13 +33,19 @@ import (
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
+	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // callbackServer is a local HTTP server used by the callback tests instead of
 // an external endpoint, so the test suite is hermetic and deterministic.
 var callbackServer *httptest.Server
+
+// minimalResourceContent is a minimal valid resource content used by several
+// tests (the applied content is merged into the managed object).
+const minimalResourceContent = "data:\n  key: value\n"
 
 var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 	BeforeAll(func() {
@@ -431,7 +437,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 		}
 
 		setupCallbackConfig := func(callbacks []operatorv1alpha1.Callbacks) {
-			configMapContent := "data:\n  key: value\n"
+			configMapContent := minimalResourceContent
 			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
 				ObjectMeta: metav1.ObjectMeta{Name: callbackConfigName},
 				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
@@ -525,6 +531,120 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 		})
 	})
 
+	Context("When a resource declares ignoreOnError", func() {
+		const ignoreMNName = "ignore-on-error-resource"
+		const ignoreConfigName = "ignore-on-error-config"
+		ignoreTypeName := types.NamespacedName{Name: ignoreMNName}
+		ignoreConfigTypeName := types.NamespacedName{Name: ignoreConfigName}
+
+		ctx := context.Background()
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, ignoreTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+				// The controller is not running in unit tests: remove the
+				// finalizer manually so the next test can recreate an object
+				// with the same name.
+				patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`))
+				_ = k8sClient.Patch(ctx, mn, patch)
+			}
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{}
+			if err := k8sClient.Get(ctx, ignoreConfigTypeName, config); err == nil {
+				Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+			}
+		})
+
+		setupIgnoreMN := func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: ignoreMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+		}
+
+		// setupIgnoreConfig creates a configuration with one valid resource
+		// (ConfigMap) and one resource whose kind does not exist in the
+		// cluster (Widget): applying it always fails with a "no matches for
+		// kind" error.
+		setupIgnoreConfig := func(ignoreOnError bool) {
+			configMapContent := minimalResourceContent
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: ignoreConfigName},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "mn-ignore-cm",
+							},
+							Content: configMapContent,
+						},
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "Widget",
+								ApiVersion: "acme.example.com/v1",
+								Name:       "mn-widget",
+							},
+							Content:       configMapContent,
+							IgnoreOnError: ignoreOnError,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+		}
+
+		It("should absorb the apply error, keep the ManagedNamespace Available and emit a Warning event", func() {
+			setupIgnoreMN()
+			setupIgnoreConfig(true)
+
+			fakeRecorder := record.NewFakeRecorder(10)
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: fakeRecorder}
+
+			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
+			Expect(err).NotTo(HaveOccurred())
+			// The ignored resource is retried at the next requeue.
+			Expect(res.RequeueAfter).To(Equal(ignoreRetryDelay))
+
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, ignoreTypeName, mn)).To(Succeed())
+			available := meta.FindStatusCondition(mn.Status.Conditions, typeAvailableManagedNamespace)
+			Expect(available).NotTo(BeNil())
+			Expect(available.Status).To(Equal(metav1.ConditionTrue))
+			Expect(meta.IsStatusConditionTrue(mn.Status.Conditions, typeDegradedManagedNamespace)).To(BeFalse())
+			// resourcesReady counts only the resources actually applied: the
+			// ignored Widget is not counted. Other MNCs created by previous
+			// contexts may also contribute, hence the lower bound.
+			Expect(*mn.Status.ResourcesReady).To(BeNumerically(">=", 1))
+
+			// The valid resource was applied...
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "mn-ignore-cm-" + ignoreMNName, Namespace: ignoreMNName}, cm)).To(Succeed())
+
+			// ...and a Warning event was emitted for the ignored one.
+			select {
+			case event := <-fakeRecorder.Events:
+				Expect(event).To(ContainSubstring("ResourceIgnored"))
+			default:
+				Fail("expected a Warning ResourceIgnored event")
+			}
+		})
+
+		It("should fail the reconciliation and mark the ManagedNamespace Degraded when ignoreOnError is disabled", func() {
+			setupIgnoreMN()
+			setupIgnoreConfig(false)
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
+			Expect(err).To(HaveOccurred())
+
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, ignoreTypeName, mn)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(mn.Status.Conditions, typeDegradedManagedNamespace)).To(BeTrue())
+		})
+	})
+
 	Context("When a ManagedNamespace is deleted", func() {
 		const deletedMNName = "deleted-test-resource"
 		deletedTypeName := types.NamespacedName{Name: deletedMNName}
@@ -592,7 +712,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			}
 			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
 
-			configMapContent := "data:\n  key: value\n"
+			configMapContent := minimalResourceContent
 			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
 				ObjectMeta: metav1.ObjectMeta{Name: "tampered-test-config"},
 				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{

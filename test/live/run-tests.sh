@@ -6,7 +6,8 @@
 # e.g. docker-desktop) and exercises every feature end-to-end: validating
 # webhook, namespace lifecycle, resource application, PSS strictest-wins,
 # callbacks (delivery, retries, timeout, only-once), configuration propagation,
-# suspended configs, unmanaged resource detection, finalizer cleanup and metrics.
+# suspended configs, unmanaged resource detection, ignoreOnError best-effort
+# resources, finalizer cleanup and metrics.
 #
 # Usage:
 #   ./test/live/run-tests.sh
@@ -313,8 +314,33 @@ EOF
   "${KUBECTL[@]}" delete -f "${FIXTURES}/unmanaged-clusterrole.yaml" >/dev/null 2>&1 || true
 }
 
+phase_ignore_on_error() {
+  section "Phase 7: ignoreOnError (best-effort resources)"
+  delete_all_mns; wait_no_mns
+  "${KUBECTL[@]}" delete -f "${FIXTURES}/mnc-ignore-on-error.yaml" --ignore-not-found >/dev/null 2>&1 || true
+  "${KUBECTL[@]}" apply -f "${FIXTURES}/mnc-ignore-on-error.yaml" >/dev/null
+  "${KUBECTL[@]}" apply -f - <<'EOF' >/dev/null
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespace
+metadata:
+  name: live-ignore
+  labels: {live-test: ignore}
+EOF
+  wait_condition live-ignore Available True 90 && pass "MN with an unappliable resource -> Available" || fail "MN with an unappliable resource -> Available (cond='$(mn_condition live-ignore Available)')"
+  [ -z "$(mn_condition live-ignore Degraded)" ] && pass "error absorbed: no Degraded condition" || fail "error absorbed: no Degraded condition (still '$(mn_condition live-ignore Degraded)')"
+  local ready
+  ready="$("${KUBECTL[@]}" get "$MN_CR" live-ignore -o jsonpath='{.status.resourcesReady}' 2>/dev/null)"
+  [ "${ready:-0}" -ge 1 ] 2>/dev/null && pass "resourcesReady counts applied resources only (=$ready)" || fail "resourcesReady counts applied resources only (got '${ready:-}')"
+  poll 60 2 "obj_exists configmap mn-ignore-cm-live-ignore live-ignore live-ignore" \
+    && pass "valid sibling resource still applied" || fail "valid sibling resource still applied"
+  poll 60 2 "${KUBECTL[*]} -n default get events --field-selector involvedObject.name=live-ignore,reason=ResourceIgnored -o name 2>/dev/null | grep -q ." \
+    && pass "Warning ResourceIgnored event emitted on the MN" || fail "Warning ResourceIgnored event emitted on the MN"
+  "${KUBECTL[@]}" delete "$MN_CR" live-ignore >/dev/null 2>&1 || true
+  "${KUBECTL[@]}" delete -f "${FIXTURES}/mnc-ignore-on-error.yaml" >/dev/null 2>&1 || true
+}
+
 phase_deletion() {
-  section "Phase 7: deletion / finalizer / GC"
+  section "Phase 8: deletion / finalizer / GC"
   delete_all_mns; wait_no_mns
   "${KUBECTL[@]}" apply -f "${FIXTURES}/mn-basic.yaml" >/dev/null
   poll 60 2 "ns_exists live-alice"
@@ -325,7 +351,7 @@ phase_deletion() {
 }
 
 phase_metrics() {
-  section "Phase 8: metrics endpoint"
+  section "Phase 9: metrics endpoint"
   local token body pf_pid
   token="$("${KUBECTL[@]}" create token managed-namespace-controller-manager -n "${OPERATOR_NS}" 2>/dev/null)"
   if [ -z "$token" ]; then fail "metrics: cannot create SA token"; return; fi
@@ -342,7 +368,7 @@ cleanup() {
   "${KUBECTL[@]}" delete pod -n "${OPERATOR_NS}" "$CLIENT_POD" --ignore-not-found >/dev/null 2>&1 || true
   delete_all_mns
   # remove the cluster-scoped configurations applied by the suite
-  "${KUBECTL[@]}" delete mnc live-basic live-pss-privileged live-pss-restricted live-propagation --ignore-not-found >/dev/null 2>&1 || true
+  "${KUBECTL[@]}" delete mnc live-basic live-pss-privileged live-pss-restricted live-propagation live-ignore --ignore-not-found >/dev/null 2>&1 || true
 }
 
 main() {
@@ -356,6 +382,7 @@ main() {
   phase_propagation
   phase_callbacks
   phase_unmanaged
+  phase_ignore_on_error
   phase_deletion
   phase_metrics
   cleanup

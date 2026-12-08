@@ -24,6 +24,11 @@ rules:
 - apiGroups: ["operator.medinvention.io"]
   resources: ["managednamespaces/finalizers", "managednamespaceconfigurations/finalizers"]
   verbs: ["update"]
+# Events emitted by the manager (Warning events on ManagedNamespace when a
+# resource could not be applied and was ignored via ignoreOnError).
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
 # Core resources commonly provisioned in managed namespaces
 - apiGroups: [""]
   resources: ["namespaces"]

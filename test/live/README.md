@@ -12,7 +12,7 @@ collection.
 ```
 test/live/
 ├── README.md                  ← this file
-├── run-tests.sh               ← automated runner (32 assertions)
+├── run-tests.sh               ← automated runner (37 assertions)
 ├── fixtures/                  ← test YAML (one file per scenario)
 │   ├── callback-sink.yaml     ← test HTTP server (counter/flaky/timeout)
 │   ├── metrics-reader-binding.yaml
@@ -24,6 +24,7 @@ test/live/
 │   ├── mnc-pss-conflict.yaml  ← strictest-wins test
 │   ├── mnc-propagation.yaml   ← MNC → existing MN propagation
 │   ├── mnc-suspended.yaml     ← suspended configuration ignored
+│   ├── mnc-ignore-on-error.yaml ← resource of an unknown kind ignored (ignoreOnError)
 │   ├── mnc-callback-only-once.yaml
 │   ├── mnc-callback-flaky.yaml
 │   ├── mnc-callback-fail.yaml
@@ -77,8 +78,9 @@ Non-zero exit code if a scenario fails; PASS/FAIL summary at the end of the run.
 | 4 | **Propagation**: an MNC created *after* the MN propagates to existing namespaces (exercises the MNC→MN `Watches`) |
 | 5 | **Callbacks**: `onlyOnChange` (1 call, stable after re-reconciliations) ; retries against a flaky endpoint ; failure → `Degraded` condition ; **recovery** → `Available` + `Degraded` removed ; client timeout honored |
 | 6 | **Unmanaged resource**: a foreign ClusterRole (without management annotations) triggers `Degraded` instead of being adopted |
-| 7 | **Deletion**: finalizer → Namespace deleted ; managed resources GC'd via ownerReferences |
-| 8 | **Metrics**: `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposed (port-forward + SA token) |
+| 7 | **ignoreOnError**: a resource whose kind does not exist in the cluster is absorbed — MN stays `Available`, no `Degraded`, `resourcesReady` counts applied resources only, valid sibling resource applied, `Warning ResourceIgnored` event emitted |
+| 8 | **Deletion**: finalizer → Namespace deleted ; managed resources GC'd via ownerReferences |
+| 9 | **Metrics**: `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposed (port-forward + SA token) |
 
 ## Behaviors observed during live tests (good to know)
 
