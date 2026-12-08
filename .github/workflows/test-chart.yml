@@ -46,6 +46,12 @@ jobs:
         run: |
           helm lint ./dist/chart
 
+      - name: Check default image tag falls back to appVersion
+        run: |
+          # A default-values install must render a non-empty image tag
+          # (Chart.appVersion), not "repository:".
+          helm template test ./dist/chart | grep -E 'image: "[^"]+:[^"]+"'
+
       - name: Install cert-manager via Helm (wait for readiness)
         run: |
           helm repo add jetstack https://charts.jetstack.io
