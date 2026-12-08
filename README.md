@@ -265,6 +265,32 @@ kubectl apply -f https://raw.githubusercontent.com/mmohamed/managed-namespace/de
 kubebuilder edit --plugins=helm/v2-alpha # chart will be generated under 'dist/chart'
 ```
 
+### Multi-architecture image
+
+The manager image can be built for several CPU architectures in one command
+and pushed to a registry as a manifest list:
+
+```sh
+make docker-buildx IMG=medinvention/managed-namespace:pr-8
+```
+
+The default platform list (see the `PLATFORMS` variable in the Makefile) is:
+`linux/amd64`, `linux/arm/v7`, `linux/arm64`, `linux/ppc64le`, `linux/s390x`.
+Override it if needed:
+
+```sh
+make docker-buildx PLATFORMS=linux/amd64,linux/arm64 IMG=myrepo/myimage:tag
+```
+
+Requirements: docker buildx with BuildKit enabled, and an authenticated access
+to the target registry. The Go binary is cross-compiled natively (the builder
+stage runs on the build platform and `GOARCH` is derived from `TARGETARCH`),
+so no QEMU emulation is required. Verify the published platforms with:
+
+```sh
+docker buildx imagetools inspect medinvention/managed-namespace:pr-8
+```
+
 ### Cleanup
 
 ```sh
