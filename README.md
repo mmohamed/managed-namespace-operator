@@ -34,7 +34,7 @@ provisioned in **every** `ManagedNamespace`:
 | `spec.suspended` | When `true`, the configuration is ignored by the controllers. The configuration controller also sets it to `true` automatically when the configuration is invalid (invalid YAML content, invalid PSS level, invalid callback URI or CA certificate). |
 | `spec.pssconfiguration` | Pod Security Standards levels (`enforce`, `audit`, `warn` + versions) applied as labels on the managed namespaces. When several active configurations define the same category, **the strictest level wins** (`restricted` > `baseline` > `privileged`). |
 | `spec.resources` | List of arbitrary Kubernetes resources to create/update in (or across) namespaces. Content is YAML; the name of each managed resource is suffixed with the target namespace name (`<name>-<namespace>`). Resources not carrying the operator management annotations are rejected to prevent adoption of foreign resources. |
-| `spec.resources[].ignoreOnError` | When `true`, errors encountered while applying this resource (missing CRD, RBAC denial, conflict…) are logged and a `Warning` event (`ResourceIgnored`) is emitted on the `ManagedNamespace`, but the reconciliation does not fail: the `ManagedNamespace` status stays `Available` and the resource is retried every minute (useful when the resource type is installed later on). Defaults to `false`: any apply error fails the reconciliation and marks the `ManagedNamespace` `Degraded`. |
+| `spec.resources[].ignoreOnError` | When `true`, errors encountered while applying this resource (missing CRD, RBAC denial, conflict…) are logged and a `Warning` event (`ResourceIgnored`) is recorded in the operator namespace, but the reconciliation does not fail: the `ManagedNamespace` status stays `Available` and the resource is retried every minute (useful when the resource type is installed later on). Defaults to `false`: any apply error fails the reconciliation and marks the `ManagedNamespace` `Degraded`. |
 | `spec.callbacks` | List of HTTP callbacks executed during reconciliation (see below). |
 
 The configuration is validated twice with the same rules:
@@ -100,9 +100,9 @@ spec:
 
 Best-effort resources: when a resource depends on a type that may not exist yet
 (e.g. a CRD installed later on), set `ignoreOnError: true` on that resource. The
-apply error is then logged and a `Warning` event (`ResourceIgnored`) is emitted
-on the `ManagedNamespace`, but its status stays `Available` and the resource is
-retried every minute:
+apply error is then logged and a `Warning` event (`ResourceIgnored`) is recorded
+in the operator namespace, but the `ManagedNamespace` status stays `Available`
+and the resource is retried every minute:
 
 ```yaml
 spec:

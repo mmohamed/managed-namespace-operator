@@ -38,6 +38,7 @@ import (
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
 	"github.com/mmohamed/managed-namespace/internal/certs"
 	"github.com/mmohamed/managed-namespace/internal/controller"
+	"github.com/mmohamed/managed-namespace/internal/events"
 	webhookv1alpha1 "github.com/mmohamed/managed-namespace/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -199,10 +200,11 @@ func main() {
 	if err := (&controller.ManagedNamespaceReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		// GetEventRecorderFor uses the old (deprecated) events API; the new
-		// GetEventRecorder API changes the recorder interface. Keep the old
-		// API here, as controller-runtime itself does internally.
-		Recorder: mgr.GetEventRecorderFor("managednamespace-controller"), //nolint:staticcheck
+		// Store the events in the operator namespace: ManagedNamespace is
+		// cluster-scoped, so the manager-provided recorder would put its
+		// events in the "default" namespace.
+		Recorder: events.NewRecorder(mgr.GetClient(), mgr.GetScheme(),
+			"managednamespace-controller", events.NamespaceFromEnv()),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ManagedNamespace")
 		os.Exit(1)

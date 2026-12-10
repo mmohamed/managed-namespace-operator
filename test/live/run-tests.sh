@@ -333,8 +333,8 @@ EOF
   [ "${ready:-0}" -ge 1 ] 2>/dev/null && pass "resourcesReady counts applied resources only (=$ready)" || fail "resourcesReady counts applied resources only (got '${ready:-}')"
   poll 60 2 "obj_exists configmap mn-ignore-cm-live-ignore live-ignore live-ignore" \
     && pass "valid sibling resource still applied" || fail "valid sibling resource still applied"
-  poll 60 2 "${KUBECTL[*]} -n default get events --field-selector involvedObject.name=live-ignore,reason=ResourceIgnored -o name 2>/dev/null | grep -q ." \
-    && pass "Warning ResourceIgnored event emitted on the MN" || fail "Warning ResourceIgnored event emitted on the MN"
+  poll 60 2 "${KUBECTL[*]} -n ${OPERATOR_NS} get events --field-selector involvedObject.name=live-ignore,reason=ResourceIgnored -o name 2>/dev/null | grep -q ." \
+    && pass "Warning ResourceIgnored event emitted in the operator namespace" || fail "Warning ResourceIgnored event emitted in the operator namespace"
   "${KUBECTL[@]}" delete "$MN_CR" live-ignore >/dev/null 2>&1 || true
   "${KUBECTL[@]}" delete -f "${FIXTURES}/mnc-ignore-on-error.yaml" >/dev/null 2>&1 || true
 }
