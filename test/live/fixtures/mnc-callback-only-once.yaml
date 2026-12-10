@@ -1,0 +1,23 @@
+# Callback scenario: onlyOnChange. The callback must fire exactly once even
+# though the ManagedNamespace is reconciled multiple times (the operator records
+# a fingerprint of the callback definition on the ManagedNamespace).
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-callback-only-once
+spec:
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: ok
+      content: |
+        data:
+          key: value
+  callbacks:
+    - uri: "http://callback-sink.managed-namespace-system.svc.cluster.local:8080/once"
+      method: GET
+      successcodes: [200]
+      timeout: "5s"
+      retries: 1
+      onlyOnChange: true

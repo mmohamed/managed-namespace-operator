@@ -1,0 +1,19 @@
+# PSS conflict fixtures: two configurations defining different enforce levels.
+# The operator must apply the STRICTEST level (restricted) on managed namespaces.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-pss-privileged
+spec:
+  pssconfiguration:
+    enforce: privileged
+    audit: privileged
+---
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-pss-restricted
+spec:
+  pssconfiguration:
+    enforce: restricted
+    audit: restricted

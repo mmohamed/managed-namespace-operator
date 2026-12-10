@@ -38,6 +38,13 @@ type Resources struct {
 	Resource Resource `json:"resource"`
 	// +required
 	Content string `json:"content"`
+	// IgnoreOnError indicates that errors encountered while applying this
+	// resource are logged and ignored: the ManagedNamespace status stays
+	// Available, a Warning event is emitted on it, and the resource is
+	// retried at the next requeue (~1 minute). Defaults to false: any apply
+	// error fails the reconciliation and marks the ManagedNamespace Degraded.
+	// +optional
+	IgnoreOnError bool `json:"ignoreOnError,omitempty"`
 }
 
 // Resource defines the managed resource.
@@ -65,6 +72,23 @@ type Callbacks struct {
 	CACert string `json:"cacert,omitempty"`
 	// +optional
 	Headers []HTTPHeader `json:"headers,omitempty"`
+	// Timeout is the maximum duration of a single callback HTTP request.
+	// Accepted formats are Go duration strings (e.g. "30s", "1m").
+	// Defaults to 30s when empty or invalid.
+	// +optional
+	// +kubebuilder:default="30s"
+	Timeout string `json:"timeout,omitempty"`
+	// Retries is the number of retry attempts when a callback request fails
+	// (network error or non-success status code). Retries use an exponential
+	// backoff starting at 1s. Defaults to 3 when unset.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:default=3
+	Retries *int32 `json:"retries,omitempty"`
+	// OnlyOnChange executes the callback only when its definition changed
+	// since the last successful execution, instead of on every reconciliation.
+	// +optional
+	OnlyOnChange bool `json:"onlyOnChange,omitempty"`
 }
 
 // Resources defines an HTTP Header for callback.
@@ -112,6 +136,11 @@ type ManagedNamespaceConfigurationStatus struct {
 
 	// +optional
 	LastSyncTime metav1.Time `json:"lastSyncTime"`
+
+	// ObservedGeneration represents the .metadata.generation that the
+	// controller observed when generating this status.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 }
 
 // +kubebuilder:object:root=true

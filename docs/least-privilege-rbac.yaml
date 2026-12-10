@@ -1,0 +1,70 @@
+# Least-privilege RBAC example for the managed-namespace controller manager.
+#
+# The operator can provision ANY resource type described in
+# ManagedNamespaceConfiguration resources, so the truly minimal permission set
+# depends on what administrators define. This example covers a common baseline
+# (namespaces, RBAC, config maps, secrets, service accounts). Extend it with
+# the additional verbs/resources required by your configurations.
+#
+# Apply with:
+#   kubectl apply -f docs/least-privilege-rbac.yaml
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: managed-namespace-controller-manager-least-privilege
+rules:
+# Operator's own APIs
+- apiGroups: ["operator.medinvention.io"]
+  resources: ["managednamespaces", "managednamespaceconfigurations"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["operator.medinvention.io"]
+  resources: ["managednamespaces/status", "managednamespaceconfigurations/status"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: ["operator.medinvention.io"]
+  resources: ["managednamespaces/finalizers", "managednamespaceconfigurations/finalizers"]
+  verbs: ["update"]
+# Events emitted by the manager (Warning events on ManagedNamespace when a
+# resource could not be applied and was ignored via ignoreOnError).
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch"]
+# Core resources commonly provisioned in managed namespaces
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["configmaps", "secrets", "serviceaccounts"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["rbac.authorization.k8s.io"]
+  resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# Required only in self-signed webhook mode (no cert-manager): the manager
+# injects its own CA bundle into its ValidatingWebhookConfiguration. With
+# cert-manager, cert-manager's cainjector owns the caBundle and this rule can
+# be removed.
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["validatingwebhookconfigurations"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+# Uncomment and adapt for workloads provisioned in managed namespaces
+# - apiGroups: ["apps"]
+#   resources: ["deployments", "statefulsets", "daemonsets"]
+#   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+# - apiGroups: ["networking.k8s.io"]
+#   resources: ["networkpolicies", "ingresses"]
+#   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+# Bind the role to the controller manager service account created by
+# config/rbac (service account name: managed-namespace-controller-manager).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: managed-namespace-controller-manager-least-privilege-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: managed-namespace-controller-manager-least-privilege
+subjects:
+- kind: ServiceAccount
+  name: managed-namespace-controller-manager
+  namespace: managed-namespace-system
