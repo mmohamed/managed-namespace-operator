@@ -77,6 +77,13 @@ const (
 	managedNamespaceCallbackStateAnnotation = annotationPrefix + "callback-state"
 	managedNamespaceFinalizer               = annotationPrefix + "finalizer"
 	targetSlug                              = "__TARGET__"
+
+	// managedNamespaceUserNamespaceLabel is set on every namespace created by
+	// the ManagedNamespace controller. The operator's NetworkPolicy (see the
+	// Helm chart and config/default/networkpolicy.yaml) denies ingress from
+	// namespaces carrying this label, protecting the operator from pods running
+	// in user namespaces. The label value is always "true".
+	managedNamespaceUserNamespaceLabel = annotationPrefix + "user-namespace"
 )
 
 // Callback execution defaults
@@ -154,12 +161,16 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 				annotations[k] = v
 			}
 			annotations[referredAnnotation] = req.Name
+			// Label the namespace so the operator's NetworkPolicy can deny
+			// ingress from user namespaces (see managedNamespaceUserNamespaceLabel).
+			labels := copyLabels(&managedNamespace)
+			labels[managedNamespaceUserNamespaceLabel] = "true"
 			ns := &unstructured.Unstructured{}
 			ns.Object = map[string]any{
 				"metadata": map[string]any{
 					"name":        req.Name,
 					"annotations": annotations,
-					"labels":      copyLabels(&managedNamespace),
+					"labels":      labels,
 				},
 				"spec": map[string]any{},
 			}
@@ -217,6 +228,10 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	copyAnnotations[referredAnnotation] = req.Name
 	// copy labels from managed namespace (ignore PSS labels)
 	labels := copyLabels(&managedNamespace)
+	// the controller's own label marks the namespace as a user namespace: it
+	// is the selector key of the operator's NetworkPolicy, so it must always
+	// be present (this also converges namespaces created by older versions).
+	labels[managedNamespaceUserNamespaceLabel] = "true"
 	// merge with PSS labels from active configurations (strictest level wins)
 	maps.Copy(labels, getPSSLabelsFromActivesConfigurations(configurations))
 	namespace.SetLabels(labels)

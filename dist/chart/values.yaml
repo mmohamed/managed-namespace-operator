@@ -105,6 +105,22 @@ webhook:
   # Port the webhook server listens on (controller-runtime default)
   port: 9443
 
+## Protect the operator from user namespaces.
+##
+## When enabled, a NetworkPolicy denies ingress to the operator's pods from
+## the namespaces managed by this operator: the controller labels every
+## namespace it creates with managednamespace.operator.medinvention.io/user-namespace=true,
+## and the policy allows ingress only from namespaces that do NOT carry that
+## label. Pods running in user namespaces can therefore not reach the
+## webhook, metrics or health endpoints, while the API server (webhook
+## calls), kubelet probes and monitoring keep working.
+##
+## Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
+## Desktop and kindnet do not enforce NetworkPolicy: the policy is created
+## but has no effect there.
+networkPolicy:
+  enable: true
+
 ## Cert-manager integration for TLS certificates.
 ## Required for webhook certificates and metrics endpoint certificates.
 ##

@@ -190,6 +190,12 @@ phase_core_lifecycle() {
   enforce="$("${KUBECTL[@]}" get namespace live-alice -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}' 2>/dev/null)"
   [ "$enforce" = "restricted" ] && pass "PSS strictest level wins (enforce=restricted)" || fail "PSS strictest level wins (enforce='${enforce}')"
 
+  # the controller labels managed namespaces so the operator's NetworkPolicy
+  # can deny ingress from user namespaces
+  local userNs
+  userNs="$("${KUBECTL[@]}" get namespace live-alice -o jsonpath='{.metadata.labels.managednamespace\.operator\.medinvention\.io/user-namespace}' 2>/dev/null)"
+  [ "$userNs" = "true" ] && pass "managed namespace labeled user-namespace=true" || fail "managed namespace labeled user-namespace=true (got '${userNs}')"
+
   poll 60 2 "obj_exists rolebinding admin-rolebinding-live-alice live-alice live-alice" \
     && pass "managed RoleBinding created" || fail "managed RoleBinding created"
   poll 60 2 "obj_exists clusterrole mn-node-role-live-alice '' ''" \
@@ -364,6 +370,50 @@ phase_metrics() {
   echo "$body" | grep -q "managednamespace_callbacks_total" && pass "metrics: callbacks_total exposed" || fail "metrics: callbacks_total exposed"
 }
 
+phase_networkpolicy() {
+  section "Phase 10: network isolation (NetworkPolicy)"
+  # Structural check: the chart deploys a NetworkPolicy (networkPolicy.enable,
+  # default true) denying ingress from user namespaces. Enforcement depends on
+  # the CNI: docker-desktop and kindnet do not enforce NetworkPolicy, so this
+  # phase verifies the policy object itself, not the enforcement.
+  local np="managed-namespace-deny-user-namespace-ingress"
+  if "${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" >/dev/null 2>&1; then
+    pass "NetworkPolicy ${np} present in ${OPERATOR_NS}"
+  else
+    fail "NetworkPolicy ${np} present in ${OPERATOR_NS}"
+    return
+  fi
+
+  local ptypes
+  ptypes="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.policyTypes[*]}' 2>/dev/null)"
+  echo "$ptypes" | grep -qw "Ingress" && pass "policyTypes includes Ingress" || fail "policyTypes includes Ingress (got '${ptypes}')"
+
+  # allow-list semantics: ingress is allowed from namespaces that do NOT carry
+  # the user-namespace label (user namespaces are denied, everything else --
+  # API server webhook calls, probes, monitoring -- is kept)
+  local key operator
+  key="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].key}' 2>/dev/null)"
+  operator="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].operator}' 2>/dev/null)"
+  if [ "$key" = "managednamespace.operator.medinvention.io/user-namespace" ] && [ "$operator" = "DoesNotExist" ]; then
+    pass "ingress allow-list: namespaces without the user-namespace label"
+  else
+    fail "ingress allow-list: namespaces without the user-namespace label (key='${key}' operator='${operator}')"
+  fi
+
+  # the controller must label the namespaces it creates: the policy selector
+  # relies on it. Create a throwaway ManagedNamespace and check its namespace.
+  "${KUBECTL[@]}" apply -f - <<'EOF' >/dev/null 2>&1
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespace
+metadata:
+  name: live-netpol
+  labels: {live-test: netpol}
+EOF
+  poll 40 2 "${KUBECTL[*]} get namespace live-netpol -o jsonpath='{.metadata.labels.managednamespace\.operator\.medinvention\.io/user-namespace}' 2>/dev/null | grep -q '^true$'" \
+    && pass "namespace created by the controller is labeled user-namespace=true" || fail "namespace created by the controller is labeled user-namespace=true"
+  "${KUBECTL[@]}" delete "$MN_CR" live-netpol --ignore-not-found >/dev/null 2>&1 || true
+}
+
 cleanup() {
   "${KUBECTL[@]}" delete pod -n "${OPERATOR_NS}" "$CLIENT_POD" --ignore-not-found >/dev/null 2>&1 || true
   delete_all_mns
@@ -385,6 +435,7 @@ main() {
   phase_ignore_on_error
   phase_deletion
   phase_metrics
+  phase_networkpolicy
   cleanup
 
   c_blue ""

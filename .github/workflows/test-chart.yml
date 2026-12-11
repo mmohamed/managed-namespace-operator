@@ -52,6 +52,15 @@ jobs:
           # (Chart.appVersion), not "repository:".
           helm template test ./dist/chart | grep -E 'image: "[^"]+:[^"]+"'
 
+      - name: Check user-namespace NetworkPolicy is rendered by default
+        run: |
+          # The chart must protect the operator from user namespaces by default:
+          # a default-values install renders the deny-user-namespace-ingress
+          # NetworkPolicy (allow-list via namespaceSelector DoesNotExist).
+          helm template test ./dist/chart | grep -q "kind: NetworkPolicy"
+          # ...and it must disappear when the feature is explicitly disabled.
+          ! helm template test ./dist/chart --set networkPolicy.enable=false | grep -q "kind: NetworkPolicy"
+
       - name: Install cert-manager via Helm (wait for readiness)
         run: |
           helm repo add jetstack https://charts.jetstack.io

@@ -878,6 +878,25 @@ metadata:
 spec:
   selfSigned: {}
 ---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-deny-user-namespace-ingress
+  namespace: managed-namespace-system
+spec:
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchExpressions:
+        - key: managednamespace.operator.medinvention.io/user-namespace
+          operator: DoesNotExist
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
