@@ -1,0 +1,28 @@
+# Fixture for the ignoreOnError feature (live test suite).
+# Defines:
+#  - a valid ConfigMap resource (created in the managed namespace)
+#  - a resource whose kind does not exist in the cluster (Widget) with
+#    ignoreOnError: true: the apply error is logged, a Warning event is
+#    emitted on the ManagedNamespace and the resource is retried at the
+#    next requeue (~1 minute) without marking the MN Degraded.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-ignore
+spec:
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: mn-ignore-cm
+      content: |
+        data:
+          dbname: dbname-__TARGET__
+    - resource:
+        kind: Widget
+        apiVersion: acme.example.com/v1
+        name: mn-widget
+      ignoreOnError: true
+      content: |
+        data:
+          kind: widget-__TARGET__

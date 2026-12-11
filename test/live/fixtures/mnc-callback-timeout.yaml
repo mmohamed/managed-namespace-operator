@@ -1,0 +1,21 @@
+# Callback scenario: timeout. The sink delays 30s but the callback timeout is 1s
+# with retries=0, so the request must fail and the ManagedNamespace Degraded.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-callback-timeout
+spec:
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: ok
+      content: |
+        data:
+          key: value
+  callbacks:
+    - uri: "http://callback-sink.managed-namespace-system.svc.cluster.local:8080/slow?delay=30s"
+      method: GET
+      successcodes: [200]
+      timeout: "1s"
+      retries: 0

@@ -1,0 +1,22 @@
+# Callback scenario: flaky endpoint. The sink fails the first 2 requests then
+# succeeds. With retries=3 the operator must retry and eventually succeed,
+# leaving the ManagedNamespace Available. The sink counts per path (/flaky).
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-callback-flaky
+spec:
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: ok
+      content: |
+        data:
+          key: value
+  callbacks:
+    - uri: "http://callback-sink.managed-namespace-system.svc.cluster.local:8080/flaky?fail=2"
+      method: GET
+      successcodes: [200]
+      timeout: "5s"
+      retries: 3

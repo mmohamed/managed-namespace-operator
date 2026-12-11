@@ -119,7 +119,7 @@ var _ = Describe("ManagedNamespaceConfiguration Controller", func() {
 			err = k8sClient.Get(ctx, typeNamespacedName, resourceConfig)
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(resourceConfig.Status.Conditions).To(HaveLen(2))
+			Expect(resourceConfig.Status.Conditions).To(HaveLen(1))
 			var conditions []metav1.Condition
 			Expect(resourceConfig.Status.Conditions).To(ContainElement(
 				HaveField("Type", Equal("Available")), &conditions))
@@ -138,12 +138,12 @@ var _ = Describe("ManagedNamespaceConfiguration Controller", func() {
 			err = k8sClient.Get(ctx, typeNamespacedNameInvalid, invalidResourceConfig)
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(invalidResourceConfig.Status.Conditions).To(HaveLen(2))
+			Expect(invalidResourceConfig.Status.Conditions).To(HaveLen(1))
 			var invalidConditions []metav1.Condition
 			Expect(invalidResourceConfig.Status.Conditions).To(ContainElement(
 				HaveField("Type", Equal("Degraded")), &invalidConditions))
 			Expect(invalidConditions).To(HaveLen(1))
-			Expect(invalidConditions[0].Status).To(Equal(metav1.ConditionFalse))
+			Expect(invalidConditions[0].Status).To(Equal(metav1.ConditionTrue))
 			Expect(invalidConditions[0].Reason).To(Equal("ReconciliationError"))
 		})
 	})

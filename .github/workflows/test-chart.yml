@@ -19,8 +19,12 @@ jobs:
 
       - name: Install the latest version of kind
         run: |
-          curl -Lo ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
+          # -f makes curl fail on HTTP errors instead of saving the error page
+          # as the binary; retries protect against transient download failures.
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o ./kind https://kind.sigs.k8s.io/dl/latest/kind-linux-$(go env GOARCH)
           chmod +x ./kind
+          # fail fast if the download is corrupt (e.g. HTML error page)
+          ./kind version
           sudo mv ./kind /usr/local/bin/kind
 
       - name: Verify kind installation
@@ -41,6 +45,21 @@ jobs:
       - name: Lint Helm Chart
         run: |
           helm lint ./dist/chart
+
+      - name: Check default image tag falls back to appVersion
+        run: |
+          # A default-values install must render a non-empty image tag
+          # (Chart.appVersion), not "repository:".
+          helm template test ./dist/chart | grep -E 'image: "[^"]+:[^"]+"'
+
+      - name: Check user-namespace NetworkPolicy is rendered by default
+        run: |
+          # The chart must protect the operator from user namespaces by default:
+          # a default-values install renders the deny-user-namespace-ingress
+          # NetworkPolicy (allow-list via namespaceSelector DoesNotExist).
+          helm template test ./dist/chart | grep -q "kind: NetworkPolicy"
+          # ...and it must disappear when the feature is explicitly disabled.
+          ! helm template test ./dist/chart --set networkPolicy.enable=false | grep -q "kind: NetworkPolicy"
 
       - name: Install cert-manager via Helm (wait for readiness)
         run: |

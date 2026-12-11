@@ -36,7 +36,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
+	"github.com/mmohamed/managed-namespace/internal/certs"
 	"github.com/mmohamed/managed-namespace/internal/controller"
+	"github.com/mmohamed/managed-namespace/internal/events"
+	webhookv1alpha1 "github.com/mmohamed/managed-namespace/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -104,6 +107,13 @@ func main() {
 
 	// Initial webhook TLS options
 	webhookTLSOpts := tlsOpts
+	enableWebhooks := os.Getenv("ENABLE_WEBHOOKS") != "false"
+	// selfSignedHolder is set when the manager runs in self-signed webhook
+	// mode: no external certificates were provided (no cert-manager), so the
+	// manager generates its own CA, serves the webhook with it and injects the
+	// CA bundle into its ValidatingWebhookConfiguration(s).
+	var selfSignedHolder *certs.Holder
+
 	webhookServerOptions := webhook.Options{
 		TLSOpts: webhookTLSOpts,
 	}
@@ -115,6 +125,15 @@ func main() {
 		webhookServerOptions.CertDir = webhookCertPath
 		webhookServerOptions.CertName = webhookCertName
 		webhookServerOptions.KeyName = webhookCertKey
+	} else if enableWebhooks {
+		// Self-signed mode: provide the serving certificate in-memory through
+		// GetCertificate (controller-runtime then skips its file-based
+		// certificate watcher). The caBundle injection is handled by
+		// WebhookCABundleReconciler once the manager is running.
+		selfSignedHolder = certs.NewHolder()
+		webhookServerOptions.TLSOpts = append(webhookTLSOpts, selfSignedHolder.TLSOption())
+		setupLog.Info("No webhook certificates provided; using self-signed webhook mode " +
+			"(requires a single manager replica; use cert-manager for high availability)")
 	}
 
 	webhookServer := webhook.NewServer(webhookServerOptions)
@@ -181,6 +200,11 @@ func main() {
 	if err := (&controller.ManagedNamespaceReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		// Store the events in the operator namespace: ManagedNamespace is
+		// cluster-scoped, so the manager-provided recorder would put its
+		// events in the "default" namespace.
+		Recorder: events.NewRecorder(mgr.GetClient(), mgr.GetScheme(),
+			"managednamespace-controller", events.NamespaceFromEnv()),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ManagedNamespace")
 		os.Exit(1)
@@ -192,6 +216,25 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "ManagedNamespaceConfiguration")
 		os.Exit(1)
+	}
+	// nolint:goconst
+	if enableWebhooks {
+		if err := webhookv1alpha1.SetupManagedNamespaceConfigurationWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create webhook", "webhook", "ManagedNamespaceConfiguration")
+			os.Exit(1)
+		}
+	}
+	// In self-signed mode (no cert-manager), keep the caBundle of our
+	// ValidatingWebhookConfiguration(s) in sync with the generated CA so that
+	// admission works without any external certificate management.
+	if selfSignedHolder != nil {
+		if err := (&controller.WebhookCABundleReconciler{
+			Client: mgr.GetClient(),
+			Holder: selfSignedHolder,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "WebhookCABundle")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

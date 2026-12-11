@@ -18,9 +18,10 @@ package controller
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"path/filepath"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -32,10 +33,32 @@ import (
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	rbac "k8s.io/api/rbac/v1"
+	meta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-var _ = Describe("ManagedNamespace Controller", func() {
+// callbackServer is a local HTTP server used by the callback tests instead of
+// an external endpoint, so the test suite is hermetic and deterministic.
+var callbackServer *httptest.Server
+
+// minimalResourceContent is a minimal valid resource content used by several
+// tests (the applied content is merged into the managed object).
+const minimalResourceContent = "data:\n  key: value\n"
+
+var _ = Describe("ManagedNamespace Controller", Ordered, func() {
+	BeforeAll(func() {
+		callbackServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+	})
+	AfterAll(func() {
+		if callbackServer != nil {
+			callbackServer.Close()
+		}
+	})
+
 	Context("When reconciling a resource", func() {
 		const resourceName = "test-resource"
 		const resourceAnnotation = "test-annotation"
@@ -98,18 +121,6 @@ var _ = Describe("ManagedNamespace Controller", func() {
 						},
 					},
 				})
-				// load cacert for testing from local file
-				pwd, err := os.Getwd()
-				if err != nil {
-					fmt.Println(err)
-					os.Exit(1)
-				}
-				cacert, errRead := os.ReadFile(filepath.Join(pwd, "./../../test/test.cacert"))
-				if errRead != nil {
-					fmt.Println(errRead)
-					os.Exit(1)
-				}
-
 				resourceConfig := &operatorv1alpha1.ManagedNamespaceConfiguration{
 					ObjectMeta: metav1.ObjectMeta{
 						Name: resourceName,
@@ -149,7 +160,7 @@ var _ = Describe("ManagedNamespace Controller", func() {
 						},
 						Callbacks: []operatorv1alpha1.Callbacks{
 							{
-								URI:          "https://www.google.com?target=__TARGET__",
+								URI:          callbackServer.URL + "?target=__TARGET__",
 								Method:       "GET",
 								SuccessCodes: []int{200, 201},
 								Headers: []operatorv1alpha1.HTTPHeader{
@@ -162,7 +173,6 @@ var _ = Describe("ManagedNamespace Controller", func() {
 										Value: "custom-http-header-value-__TARGET__",
 									},
 								},
-								CACert: string(cacert),
 							},
 						},
 					},
@@ -222,7 +232,8 @@ var _ = Describe("ManagedNamespace Controller", func() {
 
 			namespaceLabel, found := namespace.Labels[resourceLabel]
 			Expect(found).To(BeTrue())
-			Expect(namespace.Labels).To(HaveLen(4))
+			Expect(namespace.Labels).To(HaveLen(5))
+			Expect(namespace.Labels).To(HaveKeyWithValue(managedNamespaceUserNamespaceLabel, "true"))
 			Expect(namespace.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "restricted"))
 			Expect(namespace.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/warn-version", "latest"))
 			Expect(namespace.Labels).NotTo(HaveKey("pod-security.kubernetes.io/audit"))
@@ -308,13 +319,19 @@ var _ = Describe("ManagedNamespace Controller", func() {
 			err = k8sClient.Get(ctx, typeNamespacedName, resource)
 			Expect(err).NotTo(HaveOccurred())
 
-			Expect(resource.Status.Conditions).To(HaveLen(2))
+			Expect(resource.Status.Conditions).To(HaveLen(1))
 			var conditions []metav1.Condition
 			Expect(resource.Status.Conditions).To(ContainElement(
 				HaveField("Type", Equal("Available")), &conditions))
 			Expect(conditions).To(HaveLen(1))
 			Expect(conditions[0].Status).To(Equal(metav1.ConditionTrue))
 			Expect(conditions[0].Reason).To(Equal("Available"))
+
+			// check new status fields
+			Expect(resource.Status.ObservedGeneration).To(Equal(resource.Generation))
+			Expect(resource.Status.ResourcesReady).NotTo(BeNil())
+			Expect(*resource.Status.ResourcesReady).To(Equal(int32(3)))
+			Expect(resource.Status.LastSyncTime.Time.IsZero()).To(BeFalse())
 
 			resourceConfig := &operatorv1alpha1.ManagedNamespaceConfiguration{}
 			err = k8sClient.Get(ctx, typeNamespacedName, resourceConfig)
@@ -346,6 +363,437 @@ var _ = Describe("ManagedNamespace Controller", func() {
 
 			// check data
 			Expect(configmap.Data["dbname"]).To(Equal("dbname"))
+		})
+	})
+
+	Context("When a managed namespace misses the user-namespace label", func() {
+		const convergenceResourceName = "convergence-label-resource"
+
+		It("should re-apply the label on the existing namespace", func() {
+			ctx := context.Background()
+			nsName := types.NamespacedName{Name: convergenceResourceName}
+
+			By("pre-creating the namespace without the operator label (as an older version would have left it)")
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: convergenceResourceName,
+					Annotations: map[string]string{
+						referredAnnotation: convergenceResourceName,
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, namespace)).To(Succeed())
+
+			By("creating the ManagedNamespace and reconciling it")
+			managedNamespace := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: convergenceResourceName,
+				},
+			}
+			Expect(k8sClient.Create(ctx, managedNamespace)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: nsName,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the label has been re-applied on the namespace")
+			reFetched := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, nsName, reFetched)).To(Succeed())
+			Expect(reFetched.Labels).To(HaveKeyWithValue(managedNamespaceUserNamespaceLabel, "true"))
+
+			By("cleaning up")
+			Expect(k8sClient.Delete(ctx, managedNamespace)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, reFetched)).To(Succeed())
+		})
+	})
+
+	Context("When merging PSS labels from multiple configurations", func() {
+		It("should keep the strictest level per category and ignore suspended configurations", func() {
+			configurations := operatorv1alpha1.ManagedNamespaceConfigurationList{
+				Items: []operatorv1alpha1.ManagedNamespaceConfiguration{
+					{
+						Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+							PSS: operatorv1alpha1.PSSConfiguration{
+								Enforce: "privileged",
+								Audit:   "restricted",
+							},
+						},
+					},
+					{
+						Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+							PSS: operatorv1alpha1.PSSConfiguration{
+								Enforce: "restricted",
+								Audit:   "baseline",
+								Warn:    "privileged",
+							},
+						},
+					},
+					{
+						Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+							Suspended: true,
+							PSS: operatorv1alpha1.PSSConfiguration{
+								Enforce: "privileged",
+								Warn:    "privileged",
+							},
+						},
+					},
+				},
+			}
+			labels := getPSSLabelsFromActivesConfigurations(configurations)
+			// strictest wins: restricted > privileged for enforce
+			Expect(labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "restricted"))
+			// audit: only the first configuration defines it
+			Expect(labels).To(HaveKeyWithValue("pod-security.kubernetes.io/audit", "restricted"))
+			// warn: only privileged defined by active configurations
+			Expect(labels).To(HaveKeyWithValue("pod-security.kubernetes.io/warn", "privileged"))
+		})
+	})
+
+	Context("When executing callbacks", func() {
+		const callbackMNName = "callback-test-resource"
+		const callbackConfigName = "callback-test-config"
+		callbackTypeName := types.NamespacedName{Name: callbackMNName}
+		callbackConfigTypeName := types.NamespacedName{Name: callbackConfigName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, callbackTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+				// The controller is not running in unit tests: remove the
+				// finalizer manually so the next test can recreate an object
+				// with the same name.
+				patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`))
+				_ = k8sClient.Patch(ctx, mn, patch)
+			}
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{}
+			if err := k8sClient.Get(ctx, callbackConfigTypeName, config); err == nil {
+				Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+			}
+		})
+
+		setupCallbackMN := func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: callbackMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+		}
+
+		setupCallbackConfig := func(callbacks []operatorv1alpha1.Callbacks) {
+			configMapContent := minimalResourceContent
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: callbackConfigName},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "mn-callback-cm",
+							},
+							Content: configMapContent,
+						},
+					},
+					Callbacks: callbacks,
+				},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+		}
+
+		It("should retry failing callbacks and succeed when the endpoint recovers", func() {
+			var attempts int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if atomic.AddInt32(&attempts, 1) <= 2 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			setupCallbackMN()
+			retries := int32(3)
+			setupCallbackConfig([]operatorv1alpha1.Callbacks{
+				{URI: server.URL, Method: "GET", Retries: &retries},
+			})
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(atomic.LoadInt32(&attempts)).To(Equal(int32(3)))
+		})
+
+		It("should return an error when callback retries are exhausted", func() {
+			var attempts int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&attempts, 1)
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer server.Close()
+
+			setupCallbackMN()
+			retries := int32(1)
+			setupCallbackConfig([]operatorv1alpha1.Callbacks{
+				{URI: server.URL, Method: "GET", Retries: &retries},
+			})
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
+			Expect(err).To(HaveOccurred())
+			// 1 initial attempt + 1 retry
+			Expect(atomic.LoadInt32(&attempts)).To(Equal(int32(2)))
+		})
+
+		It("should execute the callback only once when OnlyOnChange is enabled", func() {
+			var hits int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				atomic.AddInt32(&hits, 1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			setupCallbackMN()
+			setupCallbackConfig([]operatorv1alpha1.Callbacks{
+				{URI: server.URL, Method: "GET", OnlyOnChange: true},
+			})
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(atomic.LoadInt32(&hits)).To(Equal(int32(1)))
+
+			// The fingerprint of the callback must be recorded on the ManagedNamespace
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, callbackTypeName, mn)).To(Succeed())
+			Expect(mn.Annotations).To(HaveKey(callbackStateAnnotationKey(callbackConfigName, 0)))
+
+			// Second reconciliation: the callback must be skipped
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(atomic.LoadInt32(&hits)).To(Equal(int32(1)))
+		})
+	})
+
+	Context("When a resource declares ignoreOnError", func() {
+		const ignoreMNName = "ignore-on-error-resource"
+		const ignoreConfigName = "ignore-on-error-config"
+		ignoreTypeName := types.NamespacedName{Name: ignoreMNName}
+		ignoreConfigTypeName := types.NamespacedName{Name: ignoreConfigName}
+
+		ctx := context.Background()
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, ignoreTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+				// The controller is not running in unit tests: remove the
+				// finalizer manually so the next test can recreate an object
+				// with the same name.
+				patch := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"finalizers":null}}`))
+				_ = k8sClient.Patch(ctx, mn, patch)
+			}
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{}
+			if err := k8sClient.Get(ctx, ignoreConfigTypeName, config); err == nil {
+				Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+			}
+		})
+
+		setupIgnoreMN := func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: ignoreMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+		}
+
+		// setupIgnoreConfig creates a configuration with one valid resource
+		// (ConfigMap) and one resource whose kind does not exist in the
+		// cluster (Widget): applying it always fails with a "no matches for
+		// kind" error.
+		setupIgnoreConfig := func(ignoreOnError bool) {
+			configMapContent := minimalResourceContent
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: ignoreConfigName},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "mn-ignore-cm",
+							},
+							Content: configMapContent,
+						},
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "Widget",
+								ApiVersion: "acme.example.com/v1",
+								Name:       "mn-widget",
+							},
+							Content:       configMapContent,
+							IgnoreOnError: ignoreOnError,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+		}
+
+		It("should absorb the apply error, keep the ManagedNamespace Available and emit a Warning event", func() {
+			setupIgnoreMN()
+			setupIgnoreConfig(true)
+
+			fakeRecorder := record.NewFakeRecorder(10)
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: fakeRecorder}
+
+			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
+			Expect(err).NotTo(HaveOccurred())
+			// The ignored resource is retried at the next requeue.
+			Expect(res.RequeueAfter).To(Equal(ignoreRetryDelay))
+
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, ignoreTypeName, mn)).To(Succeed())
+			available := meta.FindStatusCondition(mn.Status.Conditions, typeAvailableManagedNamespace)
+			Expect(available).NotTo(BeNil())
+			Expect(available.Status).To(Equal(metav1.ConditionTrue))
+			Expect(meta.IsStatusConditionTrue(mn.Status.Conditions, typeDegradedManagedNamespace)).To(BeFalse())
+			// resourcesReady counts only the resources actually applied: the
+			// ignored Widget is not counted. Other MNCs created by previous
+			// contexts may also contribute, hence the lower bound.
+			Expect(*mn.Status.ResourcesReady).To(BeNumerically(">=", 1))
+
+			// The valid resource was applied...
+			cm := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "mn-ignore-cm-" + ignoreMNName, Namespace: ignoreMNName}, cm)).To(Succeed())
+
+			// ...and a Warning event was emitted for the ignored one.
+			select {
+			case event := <-fakeRecorder.Events:
+				Expect(event).To(ContainSubstring("ResourceIgnored"))
+			default:
+				Fail("expected a Warning ResourceIgnored event")
+			}
+		})
+
+		It("should fail the reconciliation and mark the ManagedNamespace Degraded when ignoreOnError is disabled", func() {
+			setupIgnoreMN()
+			setupIgnoreConfig(false)
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
+			Expect(err).To(HaveOccurred())
+
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, ignoreTypeName, mn)).To(Succeed())
+			Expect(meta.IsStatusConditionTrue(mn.Status.Conditions, typeDegradedManagedNamespace)).To(BeTrue())
+		})
+	})
+
+	Context("When a ManagedNamespace is deleted", func() {
+		const deletedMNName = "deleted-test-resource"
+		deletedTypeName := types.NamespacedName{Name: deletedMNName}
+
+		It("should clean up the namespace and remove the finalizer", func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: deletedMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: deletedTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			// the namespace has been created and the finalizer added
+			namespace := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, deletedTypeName, namespace)).To(Succeed())
+			Expect(k8sClient.Get(ctx, deletedTypeName, mn)).To(Succeed())
+			Expect(mn.Finalizers).To(ContainElement(managedNamespaceFinalizer))
+
+			// delete the ManagedNamespace: the finalizer keeps it around
+			Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+
+			// trigger the finalization: the controller removes the finalizer
+			// and best-effort deletes the associated namespace
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: deletedTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, deletedTypeName, &operatorv1alpha1.ManagedNamespace{})
+				return err != nil
+			}, time.Minute, time.Second).Should(BeTrue(), "ManagedNamespace should be removed after finalization")
+
+			// The associated namespace deletion has been triggered. Note: in
+			// envtest the namespace controller (kube-controller-manager) does
+			// not run, so a deleted namespace stays in "Terminating" phase
+			// forever. We therefore assert that deletion was initiated
+			// (deletionTimestamp set), which is what the finalizer guarantees.
+			// On a real cluster (e2e/kind) the namespace is fully removed.
+			Eventually(func() bool {
+				ns := &corev1.Namespace{}
+				err := k8sClient.Get(ctx, deletedTypeName, ns)
+				if err != nil {
+					return true
+				}
+				return ns.DeletionTimestamp != nil
+			}, time.Minute, time.Second).Should(BeTrue(), "Namespace deletion should be triggered by finalization")
+		})
+	})
+
+	Context("When a resource managed by the operator is tampered with", func() {
+		const tamperedMNName = "tampered-test-resource"
+		tamperedTypeName := types.NamespacedName{Name: tamperedMNName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, tamperedTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+		})
+
+		It("should fail when an existing resource is no longer managed", func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: tamperedMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			configMapContent := minimalResourceContent
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "tampered-test-config"},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "mn-tampered-cm",
+							},
+							Content: configMapContent,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: tamperedTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			// simulate tampering: remove the management annotation from the resource
+			cm := &corev1.ConfigMap{}
+			cmName := types.NamespacedName{Name: "mn-tampered-cm-" + tamperedMNName, Namespace: tamperedMNName}
+			Expect(k8sClient.Get(ctx, cmName, cm)).To(Succeed())
+			cm.Annotations = nil
+			Expect(k8sClient.Update(ctx, cm)).To(Succeed())
+
+			// the next reconciliation must detect the unmanaged resource
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: tamperedTypeName})
+			Expect(err).To(HaveOccurred())
+
+			// cleanup the tampered configuration
+			Expect(k8sClient.Delete(ctx, config)).To(Succeed())
 		})
 	})
 })

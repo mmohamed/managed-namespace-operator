@@ -71,10 +71,31 @@ spec:
                       type: array
                     method:
                       type: string
+                    onlyOnChange:
+                      description: |-
+                        OnlyOnChange executes the callback only when its definition changed
+                        since the last successful execution, instead of on every reconciliation.
+                      type: boolean
+                    retries:
+                      default: 3
+                      description: |-
+                        Retries is the number of retry attempts when a callback request fails
+                        (network error or non-success status code). Retries use an exponential
+                        backoff starting at 1s. Defaults to 3 when unset.
+                      format: int32
+                      minimum: 0
+                      type: integer
                     successcodes:
                       items:
                         type: integer
                       type: array
+                    timeout:
+                      default: 30s
+                      description: |-
+                        Timeout is the maximum duration of a single callback HTTP request.
+                        Accepted formats are Go duration strings (e.g. "30s", "1m").
+                        Defaults to 30s when empty or invalid.
+                      type: string
                     uri:
                       type: string
                   required:
@@ -103,6 +124,14 @@ spec:
                   properties:
                     content:
                       type: string
+                    ignoreOnError:
+                      description: |-
+                        IgnoreOnError indicates that errors encountered while applying this
+                        resource are logged and ignored: the ManagedNamespace status stays
+                        Available, a Warning event is emitted on it, and the resource is
+                        retried at the next requeue (~1 minute). Defaults to false: any apply
+                        error fails the reconciliation and marks the ManagedNamespace Degraded.
+                      type: boolean
                     resource:
                       description: Resource defines the managed resource.
                       properties:
@@ -203,6 +232,12 @@ spec:
               lastSyncTime:
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration represents the .metadata.generation that the
+                  controller observed when generating this status.
+                format: int64
+                type: integer
             type: object
         type: object
     served: true
@@ -324,6 +359,19 @@ spec:
               lastSyncTime:
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration represents the .metadata.generation that the
+                  controller observed when generating this status.
+                format: int64
+                type: integer
+              resourcesReady:
+                description: |-
+                  ResourcesReady is the number of resources successfully applied by the
+                  controller for this ManagedNamespace, out of the total number of
+                  resources defined in the active ManagedNamespaceConfigurations.
+                format: int32
+                type: integer
             type: object
         type: object
     served: true
@@ -531,6 +579,13 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - ""
+  resources:
   - namespaces
   verbs:
   - create
@@ -546,6 +601,16 @@ rules:
   - namespaces/status
   verbs:
   - get
+- apiGroups:
+  - admissionregistration.k8s.io
+  resources:
+  - validatingwebhookconfigurations
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
 - apiGroups:
   - operator.medinvention.io
   resources:
@@ -669,6 +734,23 @@ spec:
     app.kubernetes.io/name: managed-namespace
     control-plane: controller-manager
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-webhook-service
+  namespace: managed-namespace-system
+spec:
+  ports:
+  - port: 443
+    protocol: TCP
+    targetPort: 9443
+  selector:
+    app.kubernetes.io/name: managed-namespace
+    control-plane: controller-manager
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -697,9 +779,15 @@ spec:
         - --metrics-bind-address=:8443
         - --leader-elect
         - --health-probe-bind-address=:8081
+        - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: controller:latest
+        env:
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        image: medinvention/managed-namespace:0.2.0
         livenessProbe:
           httpGet:
             path: /healthz
@@ -707,7 +795,10 @@ spec:
           initialDelaySeconds: 15
           periodSeconds: 20
         name: manager
-        ports: []
+        ports:
+        - containerPort: 9443
+          name: webhook-server
+          protocol: TCP
         readinessProbe:
           httpGet:
             path: /readyz
@@ -727,11 +818,109 @@ spec:
             drop:
             - ALL
           readOnlyRootFilesystem: true
-        volumeMounts: []
+        volumeMounts:
+        - mountPath: /tmp/k8s-webhook-server/serving-certs
+          name: webhook-certs
+          readOnly: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: managed-namespace-controller-manager
       terminationGracePeriodSeconds: 10
-      volumes: []
+      volumes:
+      - name: webhook-certs
+        secret:
+          secretName: webhook-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-metrics-certs
+  namespace: managed-namespace-system
+spec:
+  dnsNames:
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc
+  - SERVICE_NAME.SERVICE_NAMESPACE.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: managed-namespace-selfsigned-issuer
+  secretName: metrics-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-serving-cert
+  namespace: managed-namespace-system
+spec:
+  dnsNames:
+  - managed-namespace-webhook-service.managed-namespace-system.svc
+  - managed-namespace-webhook-service.managed-namespace-system.svc.cluster.local
+  issuerRef:
+    kind: Issuer
+    name: managed-namespace-selfsigned-issuer
+  secretName: webhook-server-cert
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-selfsigned-issuer
+  namespace: managed-namespace-system
+spec:
+  selfSigned: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-deny-user-namespace-ingress
+  namespace: managed-namespace-system
+spec:
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchExpressions:
+        - key: managednamespace.operator.medinvention.io/user-namespace
+          operator: DoesNotExist
+  podSelector: {}
+  policyTypes:
+  - Ingress
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  annotations:
+    cert-manager.io/inject-ca-from: managed-namespace-system/managed-namespace-serving-cert
+  name: managed-namespace-validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: managed-namespace-webhook-service
+      namespace: managed-namespace-system
+      path: /validate-operator-medinvention-io-v1alpha1-managednamespaceconfiguration
+  failurePolicy: Fail
+  name: vmanagednamespaceconfiguration-v1alpha1.kb.io
+  rules:
+  - apiGroups:
+    - operator.medinvention.io
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - managednamespaceconfigurations
+  sideEffects: None
