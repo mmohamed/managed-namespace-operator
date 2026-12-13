@@ -12,7 +12,7 @@ collection.
 ```
 test/live/
 ├── README.md                  ← this file
-├── run-tests.sh               ← automated runner (37 assertions)
+├── run-tests.sh               ← automated runner (42 assertions)
 ├── fixtures/                  ← test YAML (one file per scenario)
 │   ├── callback-sink.yaml     ← test HTTP server (counter/flaky/timeout)
 │   ├── metrics-reader-binding.yaml
@@ -74,13 +74,20 @@ Non-zero exit code if a scenario fails; PASS/FAIL summary at the end of the run.
 |---|---|
 | 1 | Callback server + curl client pod deployed |
 | 2 | **Admission webhook**: rejects invalid YAML, invalid PSS level, non-HTTP URI scheme; accepts a valid configuration |
-| 3 | **Lifecycle**: MN → Available ; Namespace created with propagated annotations/labels ; finalizer ; **PSS strictest-wins** ; managed RoleBinding/ClusterRole/ConfigMap ; `__TARGET__` substitution ; ownerReferences ; `suspended` configuration ignored |
+| 3 | **Lifecycle**: MN → Available ; Namespace created with propagated annotations/labels ; finalizer ; **PSS strictest-wins** ; managed RoleBinding/ClusterRole/ConfigMap ; `__TARGET__` substitution ; ownerReferences ; `suspended` configuration ignored ; namespace labeled `managednamespace.operator.medinvention.io/user-namespace=true` |
 | 4 | **Propagation**: an MNC created *after* the MN propagates to existing namespaces (exercises the MNC→MN `Watches`) |
 | 5 | **Callbacks**: `onlyOnChange` (1 call, stable after re-reconciliations) ; retries against a flaky endpoint ; failure → `Degraded` condition ; **recovery** → `Available` + `Degraded` removed ; client timeout honored |
 | 6 | **Unmanaged resource**: a foreign ClusterRole (without management annotations) triggers `Degraded` instead of being adopted |
 | 7 | **ignoreOnError**: a resource whose kind does not exist in the cluster is absorbed — MN stays `Available`, no `Degraded`, `resourcesReady` counts applied resources only, valid sibling resource applied, `Warning ResourceIgnored` event recorded in the operator namespace |
 | 8 | **Deletion**: finalizer → Namespace deleted ; managed resources GC'd via ownerReferences |
 | 9 | **Metrics**: `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposed (port-forward + SA token) |
+| 10 | **Network isolation**: the `deny-user-namespace-ingress` NetworkPolicy is deployed with the expected allow-list semantics (`namespaceSelector` `DoesNotExist` on the `user-namespace` label) ; namespaces created by the controller carry that label |
+
+> **Note (phase 10)**: enforcement of NetworkPolicy depends on the CNI. Docker
+> Desktop and kindnet (kind's default CNI) do **not** enforce NetworkPolicy, so
+> this phase verifies the policy object structurally. On a cluster running an
+> enforcing CNI (Calico, Cilium, ...), pods in user namespaces are blocked from
+> reaching the operator's webhook/metrics/health endpoints.
 
 ## Behaviors observed during live tests (good to know)
 

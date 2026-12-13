@@ -232,7 +232,8 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 
 			namespaceLabel, found := namespace.Labels[resourceLabel]
 			Expect(found).To(BeTrue())
-			Expect(namespace.Labels).To(HaveLen(4))
+			Expect(namespace.Labels).To(HaveLen(5))
+			Expect(namespace.Labels).To(HaveKeyWithValue(managedNamespaceUserNamespaceLabel, "true"))
 			Expect(namespace.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "restricted"))
 			Expect(namespace.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/warn-version", "latest"))
 			Expect(namespace.Labels).NotTo(HaveKey("pod-security.kubernetes.io/audit"))
@@ -362,6 +363,52 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 
 			// check data
 			Expect(configmap.Data["dbname"]).To(Equal("dbname"))
+		})
+	})
+
+	Context("When a managed namespace misses the user-namespace label", func() {
+		const convergenceResourceName = "convergence-label-resource"
+
+		It("should re-apply the label on the existing namespace", func() {
+			ctx := context.Background()
+			nsName := types.NamespacedName{Name: convergenceResourceName}
+
+			By("pre-creating the namespace without the operator label (as an older version would have left it)")
+			namespace := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: convergenceResourceName,
+					Annotations: map[string]string{
+						referredAnnotation: convergenceResourceName,
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, namespace)).To(Succeed())
+
+			By("creating the ManagedNamespace and reconciling it")
+			managedNamespace := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: convergenceResourceName,
+				},
+			}
+			Expect(k8sClient.Create(ctx, managedNamespace)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client: k8sClient,
+				Scheme: k8sClient.Scheme(),
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: nsName,
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the label has been re-applied on the namespace")
+			reFetched := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, nsName, reFetched)).To(Succeed())
+			Expect(reFetched.Labels).To(HaveKeyWithValue(managedNamespaceUserNamespaceLabel, "true"))
+
+			By("cleaning up")
+			Expect(k8sClient.Delete(ctx, managedNamespace)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, reFetched)).To(Succeed())
 		})
 	})
 

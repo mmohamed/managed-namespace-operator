@@ -201,6 +201,30 @@ endpoint (enabled via `--metrics-bind-address`):
 - `managednamespace_callbacks_total{controller}`
 - `managednamespace_callbacks_errors_total{controller}`
 
+### Network isolation
+The Helm chart deploys (by default) a NetworkPolicy that protects the operator
+from the user namespaces it manages: the ManagedNamespace controller labels
+every namespace it creates with
+`managednamespace.operator.medinvention.io/user-namespace=true`, and the
+policy allows ingress to the operator's pods **only from namespaces that do
+not** carry that label. Pods running in user namespaces therefore cannot reach
+the validating webhook, the metrics or the health endpoints, while the API
+server (webhook calls), kubelet probes and monitoring keep working.
+
+- Chart: `networkPolicy.enable` (default `true`); kustomize:
+  `config/network-policy/deny-user-namespace-ingress.yaml` (included in
+  `dist/install.yaml`)
+- **Enforcement requires a CNI that implements NetworkPolicy** (Calico,
+  Cilium, ...). Docker Desktop and kindnet do not enforce NetworkPolicy: the
+  policy is created but has no effect on those clusters.
+- Why no egress policy: NetworkPolicy is allow-list based. A policy denying
+  egress to the operator namespace from user namespaces would have to allow
+  *everything else*, including internet and API-server traffic — on an
+  enforcing CNI that breaks user workloads. The ingress policy above already
+  blocks user-namespace → operator traffic on every CNI that enforces
+  NetworkPolicy at all. If source-side enforcement is wanted, apply an egress
+  policy in the user namespaces yourself.
+
 ## Usage helm chart
 
 ```sh

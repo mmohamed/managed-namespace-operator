@@ -1,0 +1,31 @@
+# Protect the operator from user namespaces.
+#
+# The ManagedNamespace controller labels every namespace it creates with
+# managednamespace.operator.medinvention.io/user-namespace=true. This policy
+# allows ingress to the operator's pods only from namespaces that do NOT carry
+# that label: pods running in user namespaces cannot reach the webhook, metrics
+# or health endpoints, while the API server (webhook calls), kubelet probes and
+# monitoring keep working.
+#
+# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
+# Desktop and kindnet do not enforce NetworkPolicy: the policy is a no-op there.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: managed-namespace
+    app.kubernetes.io/managed-by: kustomize
+  name: deny-user-namespace-ingress
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Allow ingress from any namespace that is not a user namespace managed by
+    # this operator. Keep this label key in sync with the controller constant
+    # managedNamespaceUserNamespaceLabel.
+    - from:
+      - namespaceSelector:
+          matchExpressions:
+          - key: managednamespace.operator.medinvention.io/user-namespace
+            operator: DoesNotExist
