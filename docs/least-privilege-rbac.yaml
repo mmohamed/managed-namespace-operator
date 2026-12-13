@@ -6,6 +6,15 @@
 # (namespaces, RBAC, config maps, secrets, service accounts). Extend it with
 # the additional verbs/resources required by your configurations.
 #
+# SECURITY NOTE: the operator applies configuration content with its own
+# service account identity. Anyone allowed to CREATE ManagedNamespace-
+# Configurations therefore inherits (a subset of) this role's permissions —
+# Kubernetes escalation prevention bounds grants to what the operator already
+# holds, but the operator's full set (here: RBAC objects, secrets) becomes
+# reachable by configuration authors. Treat "create MNC" as a delegation of
+# this role: grant it only to trusted administrators, and trim the rules below
+# to exactly what your configurations need.
+#
 # Apply with:
 #   kubectl apply -f docs/least-privilege-rbac.yaml
 ---

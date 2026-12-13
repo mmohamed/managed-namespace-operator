@@ -155,3 +155,61 @@ func TestToAggregate(t *testing.T) {
 		t.Errorf("expected aggregated error")
 	}
 }
+
+func TestValidateConfigurationCallbackTimeoutCapped(t *testing.T) {
+	spec := validSpec()
+	// A bounded timeout is accepted.
+	spec.Callbacks[0].Timeout = "30s"
+	if len(ValidateConfiguration(spec)) != 0 {
+		t.Errorf("expected no error for a bounded timeout")
+	}
+	// An unbounded timeout (the DoS vector) is rejected.
+	spec.Callbacks[0].Timeout = "9999h"
+	if len(ValidateConfiguration(spec)) == 0 {
+		t.Errorf("expected error for an unbounded callback timeout")
+	}
+	// A zero/negative timeout is rejected.
+	spec.Callbacks[0].Timeout = "0s"
+	if len(ValidateConfiguration(spec)) == 0 {
+		t.Errorf("expected error for a zero timeout")
+	}
+}
+
+func TestValidateConfigurationCallbackRetriesCapped(t *testing.T) {
+	spec := validSpec()
+	spec.Callbacks[0].Retries = int32Ptr(MaxCallbackRetries)
+	if len(ValidateConfiguration(spec)) != 0 {
+		t.Errorf("expected no error at the retries cap")
+	}
+	spec.Callbacks[0].Retries = int32Ptr(MaxCallbackRetries + 1)
+	if len(ValidateConfiguration(spec)) == 0 {
+		t.Errorf("expected error above the retries cap")
+	}
+}
+
+func TestDangerousResourceWarnings(t *testing.T) {
+	// A benign ConfigMap produces no warning.
+	if w := DangerousResourceWarnings(validSpec()); len(w) != 0 {
+		t.Errorf("expected no warning for a ConfigMap, got %v", w)
+	}
+	// Privilege-sensitive kinds produce exactly one warning each (deduplicated).
+	spec := validSpec()
+	spec.Resources = append(spec.Resources,
+		operatorv1alpha1.Resources{
+			Resource: operatorv1alpha1.Resource{Kind: "ClusterRoleBinding", ApiVersion: "rbac.authorization.k8s.io/v1", Name: "a"},
+			Content:  "roleRef: {}\nsubjects: []\n",
+		},
+		operatorv1alpha1.Resources{
+			Resource: operatorv1alpha1.Resource{Kind: "ClusterRoleBinding", ApiVersion: "rbac.authorization.k8s.io/v1", Name: "b"},
+			Content:  "roleRef: {}\nsubjects: []\n",
+		},
+		operatorv1alpha1.Resources{
+			Resource: operatorv1alpha1.Resource{Kind: "Secret", ApiVersion: "v1", Name: "s"},
+			Content:  "data: {}\n",
+		},
+	)
+	warnings := DangerousResourceWarnings(spec)
+	if len(warnings) != 2 {
+		t.Errorf("expected 2 deduplicated warnings (RBAC + Secret), got %d: %v", len(warnings), warnings)
+	}
+}

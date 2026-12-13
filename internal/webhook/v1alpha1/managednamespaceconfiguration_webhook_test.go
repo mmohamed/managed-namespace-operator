@@ -66,6 +66,24 @@ var _ = Describe("ManagedNamespaceConfiguration Webhook", func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
+		It("Should warn but admit creation when the configuration contains privilege-sensitive kinds", func() {
+			obj.Spec = operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+				Resources: []operatorv1alpha1.Resources{
+					{
+						Resource: operatorv1alpha1.Resource{
+							Kind:       "ClusterRoleBinding",
+							ApiVersion: "rbac.authorization.k8s.io/v1",
+							Name:       "test",
+						},
+						Content: "roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n  name: cluster-admin\nsubjects: []\n",
+					},
+				},
+			}
+			warnings, err := validator.ValidateCreate(ctx, obj)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(warnings).NotTo(BeEmpty())
+		})
+
 		It("Should deny creation when a resource content is not valid YAML", func() {
 			obj.Spec = operatorv1alpha1.ManagedNamespaceConfigurationSpec{
 				Resources: []operatorv1alpha1.Resources{

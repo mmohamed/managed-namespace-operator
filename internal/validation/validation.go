@@ -27,12 +27,25 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
+)
+
+const (
+	// MaxCallbackTimeout caps the per-request callback timeout. Callbacks are
+	// executed synchronously from the reconciliation loop: an unbounded
+	// timeout (e.g. "9999h") pointing at a non-responding endpoint would
+	// stall the controller worker indefinitely (denial of service).
+	MaxCallbackTimeout = 60 * time.Second
+	// MaxCallbackRetries caps the number of retries so that the worst-case
+	// work per callback ((MaxCallbackRetries+1) * MaxCallbackTimeout) stays
+	// bounded.
+	MaxCallbackRetries = 10
 )
 
 // ValidPSSLevels lists the Pod Security Standards levels accepted by the
@@ -147,8 +160,18 @@ func validateCallback(callback operatorv1alpha1.Callbacks, path *field.Path) fie
 		}
 	}
 
-	if callback.Retries != nil && *callback.Retries < 0 {
-		allErrs = append(allErrs, field.Invalid(path.Child("retries"), *callback.Retries, "retries must be greater or equal to 0"))
+	if callback.Retries != nil && (*callback.Retries < 0 || *callback.Retries > MaxCallbackRetries) {
+		allErrs = append(allErrs, field.Invalid(path.Child("retries"), *callback.Retries,
+			fmt.Sprintf("retries must be between 0 and %d", MaxCallbackRetries)))
+	}
+	if callback.Timeout != "" {
+		if d, err := time.ParseDuration(callback.Timeout); err != nil {
+			allErrs = append(allErrs, field.Invalid(path.Child("timeout"), callback.Timeout,
+				"timeout must be a valid duration (e.g. \"30s\")"))
+		} else if d <= 0 || d > MaxCallbackTimeout {
+			allErrs = append(allErrs, field.Invalid(path.Child("timeout"), callback.Timeout,
+				fmt.Sprintf("timeout must be positive and <= %s", MaxCallbackTimeout)))
+		}
 	}
 
 	for i, header := range callback.Headers {
@@ -159,6 +182,67 @@ func validateCallback(callback operatorv1alpha1.Callbacks, path *field.Path) fie
 	}
 
 	return allErrs
+}
+
+// DangerousResourceWarnings returns non-blocking admission warnings for
+// resource kinds that carry cluster-privilege risk when applied through a
+// ManagedNamespaceConfiguration.
+//
+// The operator applies configuration content with its own service account
+// identity: anyone allowed to create MNCs effectively delegates the
+// operator's RBAC to them (Kubernetes escalation prevention still limits
+// grants to permissions the operator already holds, but the operator's full
+// permission set — e.g. ValidatingWebhookConfiguration updates — becomes
+// reachable). Warnings make this visible to operators and auditors without
+// breaking the legitimate "provision tenant RBAC via MNC" use case.
+func DangerousResourceWarnings(spec operatorv1alpha1.ManagedNamespaceConfigurationSpec) []string {
+	var warnings []string
+	seen := map[string]bool{}
+	for _, resource := range spec.Resources {
+		kind := strings.TrimSpace(resource.Resource.Kind)
+		if kind == "" {
+			continue
+		}
+		warning, dangerous := dangerousKindWarning(apiGroupOf(resource.Resource.ApiVersion), kind)
+		if !dangerous {
+			continue
+		}
+		key := strings.ToLower(kind)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		warnings = append(warnings, warning)
+	}
+	return warnings
+}
+
+// apiGroupOf extracts the API group from an apiVersion string
+// ("v1" -> "", "rbac.authorization.k8s.io/v1" -> "rbac.authorization.k8s.io").
+func apiGroupOf(apiVersion string) string {
+	apiVersion = strings.TrimSpace(apiVersion)
+	if i := strings.LastIndex(apiVersion, "/"); i >= 0 {
+		return apiVersion[:i]
+	}
+	return ""
+}
+
+// dangerousKindWarning reports whether a kind carries cluster-privilege risk
+// and returns the warning message to display at admission time.
+func dangerousKindWarning(group, kind string) (string, bool) {
+	switch {
+	case strings.EqualFold(group, "rbac.authorization.k8s.io"):
+		return fmt.Sprintf("resource kind %q is an RBAC object: it is applied with the operator's own identity, so MNC-create permission delegates the operator's RBAC to its creator (grants remain bounded by Kubernetes escalation prevention)", kind), true
+	case strings.EqualFold(group, "admissionregistration.k8s.io") &&
+		(strings.EqualFold(kind, "ValidatingWebhookConfiguration") || strings.EqualFold(kind, "MutatingWebhookConfiguration")):
+		return fmt.Sprintf("resource kind %q configures cluster-wide admission control: applying it lets the configuration creator redirect or disable validating webhooks", kind), true
+	case strings.EqualFold(group, "authentication.k8s.io") && strings.EqualFold(kind, "TokenRequest"):
+		return fmt.Sprintf("resource kind %q requests service account tokens: applying it lets the configuration creator obtain credentials beyond their own", kind), true
+	case strings.EqualFold(group, "") &&
+		(strings.EqualFold(kind, "Secret") || strings.EqualFold(kind, "ServiceAccount")):
+		return fmt.Sprintf("resource kind %q is a sensitive core object: content is applied with the operator's identity and may expose credentials cluster-wide depending on the operator's RBAC", kind), true
+	}
+	return "", false
 }
 
 // ToAggregate converts a field.ErrorList into a single error suitable for an

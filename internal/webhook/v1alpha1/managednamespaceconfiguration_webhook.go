@@ -57,14 +57,20 @@ type ManagedNamespaceConfigurationCustomValidator struct {
 func (v *ManagedNamespaceConfigurationCustomValidator) ValidateCreate(_ context.Context, obj *operatorv1alpha1.ManagedNamespaceConfiguration) (admission.Warnings, error) {
 	managednamespaceconfigurationlog.Info("Validation for ManagedNamespaceConfiguration upon creation", "name", obj.GetName())
 
-	return nil, validation.ToAggregate(validation.ValidateConfiguration(obj.Spec))
+	// Non-blocking security warnings for privilege-sensitive resource kinds
+	// (RBAC, webhooks, tokens, secrets): the operator applies configuration
+	// content with its own identity, so MNC-create permission delegates its
+	// RBAC to the creator.
+	return admission.Warnings(validation.DangerousResourceWarnings(obj.Spec)),
+		validation.ToAggregate(validation.ValidateConfiguration(obj.Spec))
 }
 
 // ValidateUpdate implements webhook.CustomValidator so a webhook will be registered for the type ManagedNamespaceConfiguration.
 func (v *ManagedNamespaceConfigurationCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *operatorv1alpha1.ManagedNamespaceConfiguration) (admission.Warnings, error) {
 	managednamespaceconfigurationlog.Info("Validation for ManagedNamespaceConfiguration upon update", "name", newObj.GetName())
 
-	return nil, validation.ToAggregate(validation.ValidateConfiguration(newObj.Spec))
+	return admission.Warnings(validation.DangerousResourceWarnings(newObj.Spec)),
+		validation.ToAggregate(validation.ValidateConfiguration(newObj.Spec))
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type ManagedNamespaceConfiguration.
