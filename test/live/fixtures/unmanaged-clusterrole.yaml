@@ -1,0 +1,16 @@
+# Unmanaged-resource detection fixture.
+# This is a plain ClusterRole WITHOUT the operator management annotations.
+# Its name matches what the operator would create for the dedicated Managed
+# Namespace "live-unmanaged" (resource name "ucr" + "-" + namespace).
+# When the operator reconciles that ManagedNamespace it must detect the foreign
+# resource and refuse to manage it (Degraded status), instead of adopting it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ucr-live-unmanaged
+  labels:
+    app.kubernetes.io/part-of: managed-namespace-live-tests
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]

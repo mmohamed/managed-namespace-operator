@@ -5,3 +5,13 @@ metadata:
     app.kubernetes.io/name: managed-namespace
     app.kubernetes.io/managed-by: kustomize
   name: managednamespace-sample
+  # Annotations copied onto the managed Namespace created for this resource.
+  annotations:
+    owner.example.com/team: platform
+---
+# A ManagedNamespace has no spec: its name defines the managed Namespace.
+# Every non-suspended ManagedNamespaceConfiguration (see
+# operator_v1alpha1_managednamespaceconfiguration.yaml) is applied to the
+# namespace of every ManagedNamespace. Delete this resource to remove the
+# namespace and all resources owned by it (garbage collected via owner
+# references).

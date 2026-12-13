@@ -63,10 +63,31 @@ spec:
                       type: array
                     method:
                       type: string
+                    onlyOnChange:
+                      description: |-
+                        OnlyOnChange executes the callback only when its definition changed
+                        since the last successful execution, instead of on every reconciliation.
+                      type: boolean
+                    retries:
+                      default: 3
+                      description: |-
+                        Retries is the number of retry attempts when a callback request fails
+                        (network error or non-success status code). Retries use an exponential
+                        backoff starting at 1s. Defaults to 3 when unset.
+                      format: int32
+                      minimum: 0
+                      type: integer
                     successcodes:
                       items:
                         type: integer
                       type: array
+                    timeout:
+                      default: 30s
+                      description: |-
+                        Timeout is the maximum duration of a single callback HTTP request.
+                        Accepted formats are Go duration strings (e.g. "30s", "1m").
+                        Defaults to 30s when empty or invalid.
+                      type: string
                     uri:
                       type: string
                   required:
@@ -95,6 +116,14 @@ spec:
                   properties:
                     content:
                       type: string
+                    ignoreOnError:
+                      description: |-
+                        IgnoreOnError indicates that errors encountered while applying this
+                        resource are logged and ignored: the ManagedNamespace status stays
+                        Available, a Warning event is emitted on it, and the resource is
+                        retried at the next requeue (~1 minute). Defaults to false: any apply
+                        error fails the reconciliation and marks the ManagedNamespace Degraded.
+                      type: boolean
                     resource:
                       description: Resource defines the managed resource.
                       properties:
@@ -195,6 +224,12 @@ spec:
               lastSyncTime:
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration represents the .metadata.generation that the
+                  controller observed when generating this status.
+                format: int64
+                type: integer
             type: object
         type: object
     served: true

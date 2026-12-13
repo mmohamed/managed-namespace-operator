@@ -1,0 +1,16 @@
+# Suspended configuration fixture: must be completely ignored by the operator.
+# The ConfigMap defined here must NOT be created in managed namespaces.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-suspended
+spec:
+  suspended: true
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: should-not-exist
+      content: |
+        data:
+          key: value

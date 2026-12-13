@@ -116,6 +116,19 @@ spec:
               lastSyncTime:
                 format: date-time
                 type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration represents the .metadata.generation that the
+                  controller observed when generating this status.
+                format: int64
+                type: integer
+              resourcesReady:
+                description: |-
+                  ResourcesReady is the number of resources successfully applied by the
+                  controller for this ManagedNamespace, out of the total number of
+                  resources defined in the active ManagedNamespaceConfigurations.
+                format: int32
+                type: integer
             type: object
         type: object
     served: true

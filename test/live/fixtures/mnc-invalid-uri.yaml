@@ -1,0 +1,18 @@
+# INVALID fixture: callback URI uses a non-HTTP scheme.
+# The validating webhook must reject it at admission time.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-invalid-uri
+spec:
+  callbacks:
+    - uri: "ftp://example.com/hook"
+      method: GET
+  resources:
+    - resource:
+        kind: ConfigMap
+        apiVersion: v1
+        name: ok
+      content: |
+        data:
+          key: value

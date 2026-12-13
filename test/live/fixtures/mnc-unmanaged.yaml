@@ -1,0 +1,22 @@
+# Unmanaged-detection test configuration: defines a single cluster-scoped
+# ClusterRole resource named "ucr". For the dedicated Managed Namespace
+# "live-unmanaged" the operator would manage a ClusterRole named
+# "ucr-live-unmanaged". The fixture unmanaged-clusterrole.yaml pre-creates that
+# exact ClusterRole WITHOUT management annotations, so the operator must detect
+# it as foreign and mark the Managed Namespace as Degraded.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespaceConfiguration
+metadata:
+  name: live-unmanaged-cfg
+spec:
+  resources:
+    - resource:
+        kind: ClusterRole
+        apiVersion: rbac.authorization.k8s.io/v1
+        name: ucr
+        clusterresource: true
+      content: |
+        rules:
+          - apiGroups: [""]
+            resources: ["configmaps"]
+            verbs: ["get", "list"]

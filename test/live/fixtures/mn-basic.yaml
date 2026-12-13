@@ -1,0 +1,12 @@
+# Basic ManagedNamespace used by the live test suite.
+# The operator must create a Namespace named "live-alice" carrying the
+# labels/annotations of this CR plus the PSS labels from active configurations.
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespace
+metadata:
+  name: live-alice
+  labels:
+    live-test: alice
+    team: platform
+  annotations:
+    live-test/owner: alice@example.com

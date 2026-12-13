@@ -18,12 +18,8 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"slices"
-	"time"
 
-	"gopkg.in/yaml.v3"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -35,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	operatorv1alpha1 "github.com/mmohamed/managed-namespace/api/v1alpha1"
+	"github.com/mmohamed/managed-namespace/internal/validation"
 )
 
 // ManagedNamespaceConfigurationReconciler reconciles a ManagedNamespaceConfiguration object
@@ -47,8 +44,6 @@ type ManagedNamespaceConfigurationReconciler struct {
 const (
 	// typeAvailableManagedNamespaceConfiguration represents the status of the ManagedNamespaceConfiguration reconciliation
 	typeAvailableManagedNamespaceConfiguration = "Available"
-	// typeProgressingManagedNamespaceConfiguration represents the status used when the ManagedNamespaceConfiguration is being reconciled
-	typeProgressingManagedNamespaceConfiguration = "Progressing"
 	// typeDegradedManagedNamespaceConfiguration represents the status used when the ManagedNamespaceConfiguration has encountered an error
 	typeDegradedManagedNamespaceConfiguration = "Degraded"
 )
@@ -58,6 +53,15 @@ const (
 // +kubebuilder:rbac:groups=operator.medinvention.io,resources=managednamespaceconfigurations/finalizers,verbs=update
 
 func (r *ManagedNamespaceConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	reconcileTotal.WithLabelValues(controllerManagedNamespaceConfiguration).Inc()
+	err := r.reconcile(ctx, req)
+	if err != nil {
+		reconcileErrors.WithLabelValues(controllerManagedNamespaceConfiguration).Inc()
+	}
+	return ctrl.Result{}, err
+}
+
+func (r *ManagedNamespaceConfigurationReconciler) reconcile(ctx context.Context, req ctrl.Request) error {
 	log := logf.FromContext(ctx)
 	log.Info("Starting reconciliation")
 
@@ -66,138 +70,59 @@ func (r *ManagedNamespaceConfigurationReconciler) Reconcile(ctx context.Context,
 	if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Error(err, "ManagedNamespaceConfiguration not found, Ignoring...")
-			return ctrl.Result{}, client.IgnoreNotFound(err)
+			return client.IgnoreNotFound(err)
 		}
 		log.Error(err, "Failed to get ManagedNamespaceConfiguration")
-		return ctrl.Result{}, err
-	}
-
-	// Initialize status conditions if not yet present
-	if len(managedNamespaceConfiguration.Status.Conditions) == 0 {
-		meta.SetStatusCondition(&managedNamespaceConfiguration.Status.Conditions, metav1.Condition{
-			Type:    typeProgressingManagedNamespaceConfiguration,
-			Status:  metav1.ConditionUnknown,
-			Reason:  "Reconciling",
-			Message: "Starting reconciliation",
-		})
-		if err := r.Status().Update(ctx, &managedNamespaceConfiguration); err != nil {
-			log.Error(err, "Failed to update ManagedNamespaceConfiguration status")
-			return ctrl.Result{}, err
-		}
-		// re-fetch
-		if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
-			log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
-			return ctrl.Result{}, err
-		}
-		// last sync time
-		patch := fmt.Appendf(nil, `{"status":{"lastSyncTime":"%s"}}`, time.Now().Format(time.RFC3339))
-		if statusErr := r.Status().Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, patch)); statusErr != nil {
-			log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status last sync time")
-			return ctrl.Result{}, statusErr
-		}
-		// re-fetch
-		if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
-			log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
-			return ctrl.Result{}, err
-		}
+		return err
 	}
 
 	if managedNamespaceConfiguration.Spec.Suspended {
-		return ctrl.Result{}, nil
+		return nil
 	}
 
-	// valide resources
-	for _, resource := range managedNamespaceConfiguration.Spec.Resources {
-		type Data map[string]any
-		out := Data{}
-		if err := yaml.Unmarshal([]byte(resource.Content), &out); err != nil {
-			log.Error(err, fmt.Sprintf("Unable to decode YAML content of resource %s of configuration %s", resource.Resource.Name, req.NamespacedName))
+	// validate the configuration using the shared validation rules
+	// (same rules enforced by the validating webhook at admission time)
+	if errs := validation.ValidateConfiguration(managedNamespaceConfiguration.Spec); len(errs) > 0 {
+		log.Error(validation.ToAggregate(errs), "Invalid ManagedNamespaceConfiguration", "name", req.NamespacedName)
 
-			// Update status condition to reflect the error
-			meta.SetStatusCondition(&managedNamespaceConfiguration.Status.Conditions, metav1.Condition{
-				Type:    typeDegradedManagedNamespaceConfiguration,
-				Status:  metav1.ConditionFalse,
-				Reason:  "ReconciliationError",
-				Message: fmt.Sprintf("Invalid ManagedNamespaceConfiguration %s resources, check logs", req.NamespacedName),
-			})
-			if statusErr := r.Status().Update(ctx, &managedNamespaceConfiguration); statusErr != nil {
-				log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status")
-				return ctrl.Result{}, statusErr
-			}
-			if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
-				log.Error(specErr, "Failed to update ManagedNamespaceConfiguration suspension status")
-				return ctrl.Result{}, specErr
-			}
-			return ctrl.Result{}, nil
-		}
-	}
-
-	// check PSS
-	invalidPSS := false
-	validPSS := []string{"privileged", "baseline", "restricted"}
-	if len(managedNamespaceConfiguration.Spec.PSS.Enforce) > 0 && !slices.Contains(validPSS, managedNamespaceConfiguration.Spec.PSS.Enforce) {
-		invalidPSS = true
-		log.Error(errors.New("invalid PSS Enforce level"), fmt.Sprintf("Invalid PSS Enforce level %s of configuration %s", managedNamespaceConfiguration.Spec.PSS.Enforce, req.NamespacedName))
-
-	}
-	if len(managedNamespaceConfiguration.Spec.PSS.Audit) > 0 && !slices.Contains(validPSS, managedNamespaceConfiguration.Spec.PSS.Audit) {
-		invalidPSS = true
-		log.Error(errors.New("invalid PSS Audit level"), fmt.Sprintf("Invalid PSS Audit level %s of configuration %s", managedNamespaceConfiguration.Spec.PSS.Audit, req.NamespacedName))
-
-	}
-	if len(managedNamespaceConfiguration.Spec.PSS.Warn) > 0 && !slices.Contains(validPSS, managedNamespaceConfiguration.Spec.PSS.Warn) {
-		invalidPSS = true
-		log.Error(errors.New("invalid PSS Warn level"), fmt.Sprintf("Invalid PSS Warn level %s of configuration %s", managedNamespaceConfiguration.Spec.PSS.Warn, req.NamespacedName))
-	}
-	if invalidPSS {
-		// Update status condition to reflect the error
+		// Update status condition to reflect the error. Following Kubernetes
+		// API conventions, a problem-type condition is True when present.
 		meta.SetStatusCondition(&managedNamespaceConfiguration.Status.Conditions, metav1.Condition{
 			Type:    typeDegradedManagedNamespaceConfiguration,
-			Status:  metav1.ConditionFalse,
+			Status:  metav1.ConditionTrue,
 			Reason:  "ReconciliationError",
-			Message: fmt.Sprintf("Invalid ManagedNamespaceConfiguration %s PSS configuration, check logs", req.NamespacedName),
+			Message: fmt.Sprintf("Invalid ManagedNamespaceConfiguration %s resources, check logs", req.NamespacedName),
 		})
+		managedNamespaceConfiguration.Status.ObservedGeneration = managedNamespaceConfiguration.Generation
+		managedNamespaceConfiguration.Status.LastSyncTime = metav1.Now()
 		if statusErr := r.Status().Update(ctx, &managedNamespaceConfiguration); statusErr != nil {
 			log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status")
-			return ctrl.Result{}, statusErr
+			return statusErr
 		}
 		if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
 			log.Error(specErr, "Failed to update ManagedNamespaceConfiguration suspension status")
-			return ctrl.Result{}, specErr
+			return specErr
 		}
-		return ctrl.Result{}, nil
+		return nil
 	}
 
-	// re-fetch
-	if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
-		log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
-		return ctrl.Result{}, err
-	}
+	// Consolidate the status in a single write.
 	meta.SetStatusCondition(&managedNamespaceConfiguration.Status.Conditions, metav1.Condition{
 		Type:    typeAvailableManagedNamespaceConfiguration,
 		Status:  metav1.ConditionTrue,
 		Reason:  "Available",
 		Message: "Reconciling done with success",
 	})
+	managedNamespaceConfiguration.Status.ObservedGeneration = managedNamespaceConfiguration.Generation
+	managedNamespaceConfiguration.Status.LastSyncTime = metav1.Now()
 	if err := r.Status().Update(ctx, &managedNamespaceConfiguration); err != nil {
 		log.Error(err, "Failed to update ManagedNamespaceConfiguration status")
-		return ctrl.Result{}, err
-	}
-	// re-fetch
-	if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
-		log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
-		return ctrl.Result{}, err
-	}
-	// last sync time
-	patch := fmt.Appendf(nil, `{"status":{"lastSyncTime":"%s"}}`, time.Now().Format(time.RFC3339))
-	if statusErr := r.Status().Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, patch)); statusErr != nil {
-		log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status last sync time")
-		return ctrl.Result{}, statusErr
+		return err
 	}
 
 	log.Info(fmt.Sprintf("ManagedNamespaceConfiguration '%s' is valid", req.NamespacedName))
 
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -205,6 +130,6 @@ func (r *ManagedNamespaceConfigurationReconciler) SetupWithManager(mgr ctrl.Mana
 	return ctrl.NewControllerManagedBy(mgr).
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
 		For(&operatorv1alpha1.ManagedNamespaceConfiguration{}).
-		Named("managednamespaceconfiguration").
+		Named(controllerManagedNamespaceConfiguration).
 		Complete(r)
 }
