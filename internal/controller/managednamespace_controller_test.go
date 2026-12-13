@@ -43,6 +43,10 @@ import (
 // an external endpoint, so the test suite is hermetic and deterministic.
 var callbackServer *httptest.Server
 
+// permissiveTransport bypasses the callback SSRF filter (which blocks
+// loopback) so the callback tests can reach the local callbackServer.
+var permissiveTransport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+
 // minimalResourceContent is a minimal valid resource content used by several
 // tests (the applied content is merged into the managed object).
 const minimalResourceContent = "data:\n  key: value\n"
@@ -208,8 +212,9 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &ManagedNamespaceReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
 			}
 
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
@@ -393,8 +398,9 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			Expect(k8sClient.Create(ctx, managedNamespace)).To(Succeed())
 
 			controllerReconciler := &ManagedNamespaceReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
 			}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
 				NamespacedName: nsName,
@@ -521,7 +527,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 				{URI: server.URL, Method: "GET", Retries: &retries},
 			})
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(atomic.LoadInt32(&attempts)).To(Equal(int32(3)))
@@ -541,7 +547,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 				{URI: server.URL, Method: "GET", Retries: &retries},
 			})
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
 			Expect(err).To(HaveOccurred())
 			// 1 initial attempt + 1 retry
@@ -561,7 +567,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 				{URI: server.URL, Method: "GET", OnlyOnChange: true},
 			})
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: callbackTypeName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(atomic.LoadInt32(&hits)).To(Equal(int32(1)))
@@ -647,7 +653,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			setupIgnoreConfig(true)
 
 			fakeRecorder := record.NewFakeRecorder(10)
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: fakeRecorder}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: fakeRecorder, CallbackTransport: permissiveTransport}
 
 			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
 			Expect(err).NotTo(HaveOccurred())
@@ -682,7 +688,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			setupIgnoreMN()
 			setupIgnoreConfig(false)
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: ignoreTypeName})
 			Expect(err).To(HaveOccurred())
 
@@ -702,7 +708,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			}
 			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: deletedTypeName})
 			Expect(err).NotTo(HaveOccurred())
 
@@ -777,7 +783,7 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 			}
 			Expect(k8sClient.Create(ctx, config)).To(Succeed())
 
-			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
 			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: tamperedTypeName})
 			Expect(err).NotTo(HaveOccurred())
 
@@ -794,6 +800,193 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 
 			// cleanup the tampered configuration
 			Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+		})
+	})
+
+	Context("When a configuration content declares its own metadata.name", func() {
+		const renamedMNName = "renamed-content-resource"
+		renamedTypeName := types.NamespacedName{Name: renamedMNName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, renamedTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+		})
+
+		It("should enforce the canonical resource name and converge on re-reconciliation", func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: renamedMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			// The content declares a metadata.name different from the canonical
+			// <name>-<namespace> convention. The operator must enforce the
+			// canonical name: otherwise the existence check (keyed by the
+			// canonical name) and the Create (keyed by the content name)
+			// disagree and every reconciliation fails with AlreadyExists.
+			config := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "renamed-content-config"},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "renamed-cm",
+							},
+							Content: "metadata:\n  name: custom-name\ndata:\n  key: value\n",
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, config)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: renamedTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			// the resource exists under the canonical name
+			cm := &corev1.ConfigMap{}
+			canonicalName := types.NamespacedName{Name: "renamed-cm-" + renamedMNName, Namespace: renamedMNName}
+			Expect(k8sClient.Get(ctx, canonicalName, cm)).To(Succeed())
+
+			// repeated reconciliations converge (no AlreadyExists loop)
+			for range 3 {
+				_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: renamedTypeName})
+				Expect(err).NotTo(HaveOccurred())
+			}
+
+			Expect(k8sClient.Delete(ctx, config)).To(Succeed())
+		})
+	})
+
+	Context("When one configuration fails to apply", func() {
+		const isolatedMNName = "isolation-test-resource"
+		isolatedTypeName := types.NamespacedName{Name: isolatedMNName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, isolatedTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+		})
+
+		It("should still apply sibling configurations and mark the namespace Degraded", func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: isolatedMNName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			// A poisoned configuration (invalid YAML content) must not prevent
+			// sibling configurations from being applied: configurations apply
+			// cluster-wide, one failing configuration would otherwise block
+			// convergence of every managed namespace.
+			poison := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "aaa-poison"},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "poison-cm",
+							},
+							Content: "a=b\nc=d\n: :",
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, poison)).To(Succeed())
+
+			healthy := &operatorv1alpha1.ManagedNamespaceConfiguration{
+				ObjectMeta: metav1.ObjectMeta{Name: "zzz-healthy"},
+				Spec: operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+					Resources: []operatorv1alpha1.Resources{
+						{
+							Resource: operatorv1alpha1.Resource{
+								Kind:       "ConfigMap",
+								ApiVersion: "v1",
+								Name:       "healthy-cm",
+							},
+							Content: minimalResourceContent,
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, healthy)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: isolatedTypeName})
+			Expect(err).To(HaveOccurred())
+
+			// the healthy configuration's resource was applied anyway
+			cm := &corev1.ConfigMap{}
+			healthyName := types.NamespacedName{Name: "healthy-cm-" + isolatedMNName, Namespace: isolatedMNName}
+			Expect(k8sClient.Get(ctx, healthyName, cm)).To(Succeed())
+
+			// the ManagedNamespace is marked Degraded
+			mnOut := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, isolatedTypeName, mnOut)).To(Succeed())
+			var degraded bool
+			for _, condition := range mnOut.Status.Conditions {
+				if condition.Type == "Degraded" && condition.Status == metav1.ConditionTrue {
+					degraded = true
+				}
+			}
+			Expect(degraded).To(BeTrue())
+
+			Expect(k8sClient.Delete(ctx, poison)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, healthy)).To(Succeed())
+		})
+	})
+
+	Context("When a third party labels the managed namespace", func() {
+		const labeledMNName = "third-party-labels-resource"
+		labeledTypeName := types.NamespacedName{Name: labeledMNName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, labeledTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+		})
+
+		It("should preserve foreign labels and annotations across reconciliations", func() {
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: labeledMNName, Labels: map[string]string{"team": "platform"}},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), CallbackTransport: permissiveTransport}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: labeledTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			// a third party (another controller, user convention) labels the
+			// managed namespace
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: labeledMNName}, ns)).To(Succeed())
+			if ns.Labels == nil {
+				ns.Labels = map[string]string{}
+			}
+			ns.Labels["foreign-label"] = "kept"
+			if ns.Annotations == nil {
+				ns.Annotations = map[string]string{}
+			}
+			ns.Annotations["foreign-annotation"] = "kept"
+			Expect(k8sClient.Update(ctx, ns)).To(Succeed())
+
+			// the next reconciliation must preserve the foreign keys while
+			// keeping the operator-managed ones
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: labeledTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, client.ObjectKey{Name: labeledMNName}, ns)).To(Succeed())
+			Expect(ns.Labels).To(HaveKeyWithValue("foreign-label", "kept"))
+			Expect(ns.Labels).To(HaveKeyWithValue("team", "platform"))
+			Expect(ns.Labels).To(HaveKeyWithValue(managedNamespaceUserNamespaceLabel, "true"))
+			Expect(ns.Annotations).To(HaveKeyWithValue("foreign-annotation", "kept"))
+			Expect(ns.Annotations).To(HaveKey(referredAnnotation))
 		})
 	})
 })

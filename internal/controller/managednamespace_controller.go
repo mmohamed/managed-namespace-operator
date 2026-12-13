@@ -23,8 +23,10 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -58,6 +60,12 @@ type ManagedNamespaceReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+	// CallbackTransport optionally replaces the HTTP transport used for
+	// webhook callbacks. When nil, a transport is used that refuses callback
+	// destinations resolving to reserved ranges (loopback, link-local, cloud
+	// metadata) — SSRF protection. Tests reaching a local test server may
+	// inject http.DefaultTransport here.
+	CallbackTransport *http.Transport
 }
 
 // Definitions to manage status conditions
@@ -234,8 +242,20 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	labels[managedNamespaceUserNamespaceLabel] = "true"
 	// merge with PSS labels from active configurations (strictest level wins)
 	maps.Copy(labels, getPSSLabelsFromActivesConfigurations(configurations))
-	namespace.SetLabels(labels)
-	namespace.SetAnnotations(copyAnnotations)
+	// SetLabels/SetAnnotations replace the whole map: merge explicitly so
+	// labels/annotations set by third parties (other controllers, user
+	// conventions) on the managed namespace are preserved. Operator-managed
+	// keys always win. Note: PSS labels previously applied by a configuration
+	// that has since been deleted are retained (fail-safe: never weaker than
+	// the last enforced level).
+	mergedLabels := make(map[string]string, len(namespace.Labels)+len(labels))
+	maps.Copy(mergedLabels, namespace.Labels)
+	maps.Copy(mergedLabels, labels)
+	mergedAnnotations := make(map[string]string, len(namespace.Annotations)+len(copyAnnotations))
+	maps.Copy(mergedAnnotations, namespace.Annotations)
+	maps.Copy(mergedAnnotations, copyAnnotations)
+	namespace.SetLabels(mergedLabels)
+	namespace.SetAnnotations(mergedAnnotations)
 
 	if err := r.Update(ctx, &namespace); err != nil {
 		log.Error(err, "Failed to copy labels / annotations to namespace")
@@ -244,19 +264,28 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 
 	resourcesReady := int32(0)
 	ignoredResources := int32(0)
+	// Apply every configuration independently: configurations apply
+	// cluster-wide, so a single permanently failing configuration must not
+	// prevent the others from being applied on any managed namespace (a
+	// poisoned configuration would otherwise block convergence platform-wide).
+	var configurationErrs []error
 	for _, configuration := range configurations.Items {
 		applied, ignored, err := r.ApplyConfiguration(ctx, &managedNamespace, &configuration, &namespace)
 		resourcesReady += applied
 		ignoredResources += ignored
 		if err != nil {
 			log.Error(err, fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s", configuration.Name))
-			// Update status condition to reflect the error
-			if statusErr := r.markDegraded(ctx, &managedNamespace, fmt.Sprintf("Unable to apply ManagedNamespaceConfiguration %s, check logs", configuration.Name)); statusErr != nil {
-				log.Error(statusErr, "Failed to update ManagedNamespace status")
-			}
-			return ctrl.Result{}, err
+			configurationErrs = append(configurationErrs, fmt.Errorf("configuration %q: %w", configuration.Name, err))
+			continue
 		}
 		log.Info(fmt.Sprintf("Configuration '%s' applied to namespace '%s'", configuration.Name, req.Name))
+	}
+	if len(configurationErrs) > 0 {
+		// Update status condition to reflect the errors
+		if statusErr := r.markDegraded(ctx, &managedNamespace, fmt.Sprintf("Unable to apply %d ManagedNamespaceConfiguration(s), check logs", len(configurationErrs))); statusErr != nil {
+			log.Error(statusErr, "Failed to update ManagedNamespace status")
+		}
+		return ctrl.Result{}, errors.Join(configurationErrs...)
 	}
 
 	// Consolidate the status in a single write: conditions, observed
@@ -512,6 +541,17 @@ func (r *ManagedNamespaceReconciler) applyResource(ctx context.Context, managedN
 
 	rs.Object = mergemap.Merge(rs.Object, out)
 
+	// Enforce the canonical name (<resource name>-<namespace>): the content's
+	// metadata.name must not override it. Otherwise the existence check (keyed
+	// by rsName) and the Create (keyed by the content name) disagree and every
+	// subsequent reconciliation fails forever with AlreadyExists.
+	metadata, _ := rs.Object["metadata"].(map[string]any)
+	if metadata == nil {
+		metadata = map[string]any{}
+		rs.Object["metadata"] = metadata
+	}
+	metadata["name"] = rsName
+
 	// set namespace
 	if len(resource.Resource.Namespace) > 0 {
 		rs.Object["metadata"].(map[string]any)["namespace"] = resource.Resource.Namespace
@@ -645,20 +685,18 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		}
 	}
 	// init http client
-	callbaclClient := &http.Client{Timeout: timeout}
-	// ssl config
+	// The callback client uses a transport that refuses destinations resolving
+	// to reserved ranges (SSRF protection: cloud metadata, loopback,
+	// link-local). r.CallbackTransport can replace it (tests).
+	transport := r.callbackTransport()
 	if len(callback.CACert) > 0 {
 		caCertPool := x509.NewCertPool()
 		caCertPool.AppendCertsFromPEM([]byte(callback.CACert))
-		callbaclClient = &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					RootCAs: caCertPool,
-				},
-			},
+		transport.TLSClientConfig = &tls.Config{
+			RootCAs: caCertPool,
 		}
 	}
+	callbaclClient := &http.Client{Timeout: timeout, Transport: transport}
 	// build request
 	method := "GET"
 	if len(callback.Method) > 0 {
@@ -686,6 +724,79 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		return fmt.Errorf("error response code %d of callback of %s", response.StatusCode, uri)
 	}
 	return nil
+}
+
+// blockedCallbackNetworks lists the IP ranges callback destinations may not
+// resolve to (SSRF protection). Cloud metadata endpoints live in the IPv4
+// link-local range (169.254.169.254 on AWS/GCP/Azure); loopback and IPv6
+// link-local are blocked for the same reason. Callbacks to cluster-internal
+// services (Service CIDR, pod IPs) remain allowed by design — restricting
+// those is a deployment concern (egress NetworkPolicy on the operator
+// namespace).
+var blockedCallbackNetworks = mustParseCIDRs([]string{
+	"127.0.0.0/8",       // IPv4 loopback
+	"::1/128",           // IPv6 loopback
+	"169.254.0.0/16",    // IPv4 link-local (cloud metadata)
+	"fe80::/10",         // IPv6 link-local
+	"fd00:ec2::254/128", // AWS IMDSv6
+})
+
+func mustParseCIDRs(cidrs []string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(fmt.Sprintf("invalid blocked callback network %q: %v", c, err))
+		}
+		nets = append(nets, n)
+	}
+	return nets
+}
+
+// isBlockedCallbackIP reports whether an IP belongs to a blocked range.
+func isBlockedCallbackIP(ip net.IP) bool {
+	for _, n := range blockedCallbackNetworks {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// callbackDialContext resolves the callback destination and refuses to dial
+// addresses in blocked ranges. Note: the address is resolved twice (here, and
+// by the dialer below); a DNS server controlled by an attacker could in
+// theory rebind between the two lookups — restricting callback destinations
+// remains primarily a deployment concern (egress NetworkPolicy).
+func callbackDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, ipAddr := range ips {
+		if isBlockedCallbackIP(ipAddr.IP) {
+			return nil, fmt.Errorf("callback destination %q resolves to blocked address %s", address, ipAddr.IP)
+		}
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	return dialer.DialContext(ctx, network, address)
+}
+
+// callbackTransport returns the HTTP transport used for callbacks: the
+// SSRF-filtered default, or the injected r.CallbackTransport.
+func (r *ManagedNamespaceReconciler) callbackTransport() *http.Transport {
+	if r.CallbackTransport != nil {
+		return r.CallbackTransport
+	}
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         callbackDialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
 }
 
 // ptrTo is a small helper to take a pointer on an int32 value.
