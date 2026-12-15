@@ -162,8 +162,11 @@ resources successfully applied for that namespace.
 Each `ManagedNamespace` is protected by the finalizer
 `managednamespace.operator.medinvention.io/finalizer`. When the CR is deleted,
 the controller performs a best-effort deletion of the associated `Namespace`
-and then removes the finalizer, so deletion never gets stuck. Managed resources
-are also garbage collected through owner references.
+and then removes the finalizer, so deletion never gets stuck. A namespace is
+only deleted when it is **managed by that CR** (its `referred-to` annotation
+matches the CR name): a namespace that merely shares its name with a
+`ManagedNamespace` (shadowing) is never deleted. Managed resources are also
+garbage collected through owner references.
 
 > **WARNING**: uninstalling the operator while `ManagedNamespace` resources
 > exist leaves their finalizer in place; remove the finalizer manually if the
