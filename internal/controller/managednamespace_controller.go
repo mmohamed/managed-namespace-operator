@@ -214,7 +214,14 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	refferedTo, ok := namespace.Annotations[referredAnnotation]
 	if !ok || refferedTo != req.Name {
 		log.Error(nil, fmt.Sprintf("Found Namespace %s but not managed by ManagedNamespace controller", req.Name))
-		return ctrl.Result{}, nil
+		// Surface the conflict on the ManagedNamespace status and fail the
+		// reconciliation so it is retried with backoff: the condition is
+		// resolved as soon as the foreign namespace is removed or adopted.
+		conflictErr := fmt.Errorf("namespace %q already exists and is not managed by the ManagedNamespace controller", req.Name)
+		if statusErr := r.markDegraded(ctx, &managedNamespace, conflictErr.Error()); statusErr != nil {
+			log.Error(statusErr, "Failed to update ManagedNamespace status")
+		}
+		return ctrl.Result{}, conflictErr
 	}
 	log.Info(fmt.Sprintf("Namespace '%s' found, updating resources...", req.Name))
 
@@ -352,14 +359,21 @@ func (r *ManagedNamespaceReconciler) finalize(ctx context.Context, managedNamesp
 	log := logf.FromContext(ctx)
 	log.Info("Running finalization", "name", managedNamespace.Name)
 
-	// Best-effort deletion of the associated namespace. Owner references
-	// already guarantee garbage collection; this makes cleanup immediate
-	// and independent from the garbage collector.
+	// Best-effort deletion of the associated namespace — only when it is
+	// actually managed by this ManagedNamespace (the referred-to annotation
+	// matches, same criterion as the reconciliation). A namespace that merely
+	// shares its name with the ManagedNamespace (shadowing) must never be
+	// deleted here. Owner references already guarantee garbage collection for
+	// managed namespaces; this makes cleanup immediate and independent from
+	// the garbage collector.
 	ns := &corev1.Namespace{}
 	if err := r.Get(ctx, client.ObjectKey{Name: managedNamespace.Name}, ns); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.Error(err, "Failed to get namespace during finalization", "namespace", managedNamespace.Name)
 		}
+	} else if ns.Annotations[referredAnnotation] != managedNamespace.Name {
+		log.Info("Namespace exists but is not managed by this ManagedNamespace; leaving it in place",
+			"namespace", managedNamespace.Name)
 	} else if err := r.Delete(ctx, ns); err != nil && !apierrors.IsNotFound(err) {
 		log.Error(err, "Failed to delete namespace during finalization", "namespace", managedNamespace.Name)
 	}

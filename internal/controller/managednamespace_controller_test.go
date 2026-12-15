@@ -418,6 +418,153 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 		})
 	})
 
+	Context("When the ManagedNamespace name matches an existing unmanaged namespace", func() {
+		It("should surface the conflict as a Degraded condition on the ManagedNamespace", func() {
+			ctx := context.Background()
+			// unique per spec: envtest has no namespace controller, so a deleted
+			// namespace stays Terminating and cannot be re-created under the
+			// same name
+			const shadowedName = "shadowed-conflict-resource"
+			shadowedTypeName := types.NamespacedName{Name: shadowedName}
+
+			By("pre-creating a namespace with the ManagedNamespace name (not managed)")
+			foreign := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			By("creating the ManagedNamespace and reconciling it")
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: shadowedTypeName})
+			Expect(err).To(HaveOccurred())
+
+			By("checking the Degraded condition reports the conflicting namespace")
+			reFetched := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, shadowedTypeName, reFetched)).To(Succeed())
+			degraded := meta.FindStatusCondition(reFetched.Status.Conditions, typeDegradedManagedNamespace)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("ReconciliationError"))
+			Expect(degraded.Message).To(ContainSubstring(shadowedName))
+			// the conflict must not be reported as Available
+			Expect(meta.FindStatusCondition(reFetched.Status.Conditions, typeAvailableManagedNamespace)).To(BeNil())
+
+			By("checking the foreign namespace was left untouched")
+			foreignNow := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, shadowedTypeName, foreignNow)).To(Succeed())
+			Expect(foreignNow.Labels).NotTo(HaveKey(managedNamespaceUserNamespaceLabel))
+			Expect(foreignNow.Annotations).NotTo(HaveKey(referredAnnotation))
+
+			By("cleaning up")
+			Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, foreign)).To(Succeed())
+		})
+
+		It("should not delete the foreign namespace when the shadowing ManagedNamespace is deleted", func() {
+			ctx := context.Background()
+			// unique per spec: envtest has no namespace controller, so a deleted
+			// namespace stays Terminating and cannot be re-created under the
+			// same name
+			const shadowedName = "shadowed-guard-resource"
+			shadowedTypeName := types.NamespacedName{Name: shadowedName}
+
+			By("pre-creating a foreign namespace and a shadowing ManagedNamespace")
+			foreign := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: shadowedTypeName})
+			Expect(err).To(HaveOccurred())
+
+			By("deleting the ManagedNamespace and reconciling it (finalize path)")
+			Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: shadowedTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the ManagedNamespace is gone (finalizer removed)")
+			Eventually(func() bool {
+				return errors.IsNotFound(k8sClient.Get(ctx, shadowedTypeName, &operatorv1alpha1.ManagedNamespace{}))
+			}, 10*time.Second, 250*time.Millisecond).Should(BeTrue())
+
+			By("checking the foreign namespace survived")
+			foreignNow := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, shadowedTypeName, foreignNow)).To(Succeed())
+		})
+	})
+
+	Context("When deleting a ManagedNamespace whose namespace is managed", func() {
+		const managedNSName = "managed-ns-finalize-resource"
+		managedNSTypeName := types.NamespacedName{Name: managedNSName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, managedNSTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+			ns := &corev1.Namespace{}
+			if err := k8sClient.Get(ctx, managedNSTypeName, ns); err == nil {
+				Expect(k8sClient.Delete(ctx, ns)).To(Succeed())
+			}
+		})
+
+		It("should delete the managed namespace and initiate its deletion", func() {
+			ctx := context.Background()
+
+			By("creating the ManagedNamespace and reconciling it (the controller creates the namespace)")
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: managedNSName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: managedNSTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the namespace was created as managed")
+			ns := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, managedNSTypeName, ns)).To(Succeed())
+			Expect(ns.Annotations).To(HaveKeyWithValue(referredAnnotation, managedNSName))
+
+			By("deleting the ManagedNamespace and reconciling it (finalize path)")
+			Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: managedNSTypeName})
+			Expect(err).NotTo(HaveOccurred())
+
+			By("checking the ManagedNamespace is gone and the namespace deletion was initiated")
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, managedNSTypeName, &operatorv1alpha1.ManagedNamespace{})
+				return errors.IsNotFound(err)
+			}, 10*time.Second, 250*time.Millisecond).Should(BeTrue())
+			Eventually(func() bool {
+				err := k8sClient.Get(ctx, managedNSTypeName, ns)
+				return errors.IsNotFound(err) || !ns.DeletionTimestamp.IsZero()
+			}, 10*time.Second, 250*time.Millisecond).Should(BeTrue())
+		})
+	})
+
 	Context("When merging PSS labels from multiple configurations", func() {
 		It("should keep the strictest level per category and ignore suspended configurations", func() {
 			configurations := operatorv1alpha1.ManagedNamespaceConfigurationList{
