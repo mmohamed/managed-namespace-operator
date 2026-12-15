@@ -318,6 +318,24 @@ EOF
   "${KUBECTL[@]}" delete "$MN_CR" live-unmanaged >/dev/null 2>&1 || true
   "${KUBECTL[@]}" delete -f "${FIXTURES}/mnc-unmanaged.yaml" >/dev/null 2>&1 || true
   "${KUBECTL[@]}" delete -f "${FIXTURES}/unmanaged-clusterrole.yaml" >/dev/null 2>&1 || true
+
+  # 6b: an MN whose name matches an existing unmanaged namespace must surface
+  # the conflict in its status (Degraded) instead of being silently ignored
+  "${KUBECTL[@]}" create namespace live-shadow >/dev/null 2>&1 || true
+  "${KUBECTL[@]}" apply -f - <<'EOF' >/dev/null
+apiVersion: operator.medinvention.io/v1alpha1
+kind: ManagedNamespace
+metadata:
+  name: live-shadow
+  labels: {live-test: shadow}
+EOF
+  wait_condition live-shadow Degraded True 60 && pass "MN shadowing an unmanaged namespace -> Degraded" || fail "MN shadowing an unmanaged namespace -> Degraded (cond='$(mn_condition live-shadow Degraded)')"
+  # recovery: removing the foreign namespace lets the operator take over
+  "${KUBECTL[@]}" delete namespace live-shadow >/dev/null 2>&1 || true
+  wait_condition live-shadow Available True 90 && pass "foreign namespace removed -> MN recovers -> Available" || fail "foreign namespace removed -> MN recovers -> Available (cond='$(mn_condition live-shadow Available)')"
+  [ -z "$(mn_condition live-shadow Degraded)" ] && pass "stale Degraded cleared on recovery" || fail "stale Degraded cleared on recovery (still '$(mn_condition live-shadow Degraded)')"
+  "${KUBECTL[@]}" delete "$MN_CR" live-shadow >/dev/null 2>&1 || true
+  poll 90 2 "! ns_exists live-shadow" && pass "namespace removed after MN deletion" || fail "namespace removed after MN deletion"
 }
 
 phase_ignore_on_error() {

@@ -214,7 +214,14 @@ func (r *ManagedNamespaceReconciler) reconcile(ctx context.Context, req ctrl.Req
 	refferedTo, ok := namespace.Annotations[referredAnnotation]
 	if !ok || refferedTo != req.Name {
 		log.Error(nil, fmt.Sprintf("Found Namespace %s but not managed by ManagedNamespace controller", req.Name))
-		return ctrl.Result{}, nil
+		// Surface the conflict on the ManagedNamespace status and fail the
+		// reconciliation so it is retried with backoff: the condition is
+		// resolved as soon as the foreign namespace is removed or adopted.
+		conflictErr := fmt.Errorf("namespace %q already exists and is not managed by the ManagedNamespace controller", req.Name)
+		if statusErr := r.markDegraded(ctx, &managedNamespace, conflictErr.Error()); statusErr != nil {
+			log.Error(statusErr, "Failed to update ManagedNamespace status")
+		}
+		return ctrl.Result{}, conflictErr
 	}
 	log.Info(fmt.Sprintf("Namespace '%s' found, updating resources...", req.Name))
 

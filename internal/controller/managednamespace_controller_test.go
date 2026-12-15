@@ -418,6 +418,63 @@ var _ = Describe("ManagedNamespace Controller", Ordered, func() {
 		})
 	})
 
+	Context("When the ManagedNamespace name matches an existing unmanaged namespace", func() {
+		const shadowedName = "shadowed-namespace-resource"
+		shadowedTypeName := types.NamespacedName{Name: shadowedName}
+
+		AfterEach(func() {
+			mn := &operatorv1alpha1.ManagedNamespace{}
+			if err := k8sClient.Get(ctx, shadowedTypeName, mn); err == nil {
+				Expect(k8sClient.Delete(ctx, mn)).To(Succeed())
+			}
+			ns := &corev1.Namespace{}
+			if err := k8sClient.Get(ctx, shadowedTypeName, ns); err == nil {
+				Expect(k8sClient.Delete(ctx, ns)).To(Succeed())
+			}
+		})
+
+		It("should surface the conflict as a Degraded condition on the ManagedNamespace", func() {
+			ctx := context.Background()
+
+			By("pre-creating a namespace with the ManagedNamespace name (not managed)")
+			foreign := &corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			By("creating the ManagedNamespace and reconciling it")
+			mn := &operatorv1alpha1.ManagedNamespace{
+				ObjectMeta: metav1.ObjectMeta{Name: shadowedName},
+			}
+			Expect(k8sClient.Create(ctx, mn)).To(Succeed())
+
+			controllerReconciler := &ManagedNamespaceReconciler{
+				Client:            k8sClient,
+				Scheme:            k8sClient.Scheme(),
+				CallbackTransport: permissiveTransport,
+			}
+			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: shadowedTypeName})
+			Expect(err).To(HaveOccurred())
+
+			By("checking the Degraded condition reports the conflicting namespace")
+			reFetched := &operatorv1alpha1.ManagedNamespace{}
+			Expect(k8sClient.Get(ctx, shadowedTypeName, reFetched)).To(Succeed())
+			degraded := meta.FindStatusCondition(reFetched.Status.Conditions, typeDegradedManagedNamespace)
+			Expect(degraded).NotTo(BeNil())
+			Expect(degraded.Status).To(Equal(metav1.ConditionTrue))
+			Expect(degraded.Reason).To(Equal("ReconciliationError"))
+			Expect(degraded.Message).To(ContainSubstring(shadowedName))
+			// the conflict must not be reported as Available
+			Expect(meta.FindStatusCondition(reFetched.Status.Conditions, typeAvailableManagedNamespace)).To(BeNil())
+
+			By("checking the foreign namespace was left untouched")
+			foreignNow := &corev1.Namespace{}
+			Expect(k8sClient.Get(ctx, shadowedTypeName, foreignNow)).To(Succeed())
+			Expect(foreignNow.Labels).NotTo(HaveKey(managedNamespaceUserNamespaceLabel))
+			Expect(foreignNow.Annotations).NotTo(HaveKey(referredAnnotation))
+		})
+	})
+
 	Context("When merging PSS labels from multiple configurations", func() {
 		It("should keep the strictest level per category and ignore suspended configurations", func() {
 			configurations := operatorv1alpha1.ManagedNamespaceConfigurationList{
