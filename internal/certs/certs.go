@@ -14,12 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package certs provides in-memory self-signed certificate generation for the
-// operator's admission webhook, so the manager can serve TLS without
-// cert-manager. When no external certificates are configured, the manager
-// generates a self-signed CA, serves the webhook with the matching leaf
-// certificate and injects the CA into its own ValidatingWebhookConfiguration
-// (see internal/controller.WebhookCABundleReconciler).
+// Package certs provides self-signed certificate generation for the operator's
+// admission webhook, so the manager can serve TLS without cert-manager. When no
+// external certificates are configured, the manager generates a self-signed CA,
+// persists it in a Secret (see LoadOrCreateCA) so that the same CA - and
+// therefore the same caBundle - survives manager restarts, serves the webhook
+// with a leaf certificate signed by that CA and injects the CA into its own
+// ValidatingWebhookConfiguration (see
+// internal/controller.WebhookCABundleReconciler).
 package certs
 
 import (
@@ -38,9 +40,9 @@ import (
 	"time"
 )
 
-// DefaultValidity is the lifetime of generated certificates. Certificates are
-// regenerated at every manager start in self-signed mode, so a long validity
-// simply avoids expiry on long-running pods.
+// DefaultValidity is the lifetime of generated certificates. The CA is persisted
+// (LoadOrCreateCA) and reused across manager restarts, so a long validity
+// simply avoids expiry on long-running clusters.
 const DefaultValidity = 10 * 365 * 24 * time.Hour
 
 // Bundle is a self-signed CA with the serving certificate it issued.
@@ -54,13 +56,20 @@ type Bundle struct {
 	DNSNames []string
 }
 
-// GenerateSelfSigned creates a new self-signed CA (ECDSA P-256) and a serving
-// certificate valid for the given DNS names and IP addresses.
-func GenerateSelfSigned(dnsNames []string, ips []net.IP, validity time.Duration) (*Bundle, error) {
+// CA is a self-signed certificate authority (ECDSA P-256) that signs the
+// webhook serving certificates. Persist it with LoadOrCreateCA to keep the same
+// CA - and therefore the same caBundle - across manager restarts: admission
+// then never observes a caBundle/certificate mismatch during a restart.
+type CA struct {
+	key  *ecdsa.PrivateKey
+	cert *x509.Certificate
+}
+
+// GenerateCA creates a new self-signed CA (ECDSA P-256).
+func GenerateCA(validity time.Duration) (*CA, error) {
 	if validity <= 0 {
 		validity = DefaultValidity
 	}
-
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating CA private key: %w", err)
@@ -83,11 +92,68 @@ func GenerateSelfSigned(dnsNames []string, ips []net.IP, validity time.Duration)
 	if err != nil {
 		return nil, fmt.Errorf("parsing CA certificate: %w", err)
 	}
+	return &CA{key: caKey, cert: caCert}, nil
+}
 
+// LoadCA parses a CA from its PEM-encoded certificate and private key and
+// verifies that the key matches the certificate.
+func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("invalid CA certificate PEM")
+	}
+	caCert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing CA certificate: %w", err)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		return nil, fmt.Errorf("invalid CA private key PEM")
+	}
+	rawKey, err := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing CA private key: %w", err)
+	}
+	caKey, ok := rawKey.(*ecdsa.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("CA private key is not ECDSA")
+	}
+	caKeyPub, ok := caKey.Public().(*ecdsa.PublicKey)
+	caCertPub, okCert := caCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !okCert || !caKeyPub.Equal(caCertPub) {
+		return nil, fmt.Errorf("CA private key does not match the CA certificate")
+	}
+	return &CA{key: caKey, cert: caCert}, nil
+}
+
+// CertPEM returns the PEM-encoded CA certificate, suitable for injection into
+// a ValidatingWebhookConfiguration caBundle field.
+func (ca *CA) CertPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw})
+}
+
+// KeyPEM returns the PEM-encoded (PKCS#8) CA private key.
+func (ca *CA) KeyPEM() []byte {
+	der, err := x509.MarshalPKCS8PrivateKey(ca.key)
+	if err != nil {
+		// MarshalPKCS8PrivateKey only fails for unsupported key types; the CA
+		// key is always ECDSA P-256.
+		return nil
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+}
+
+// SignLeaf issues a serving certificate valid for the given DNS names and IP
+// addresses, signed by the CA.
+func (ca *CA) SignLeaf(dnsNames []string, ips []net.IP, validity time.Duration) (tls.Certificate, error) {
+	if validity <= 0 {
+		validity = DefaultValidity
+	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, fmt.Errorf("generating leaf private key: %w", err)
+		return tls.Certificate{}, fmt.Errorf("generating leaf private key: %w", err)
 	}
+	now := time.Now()
 	leafTmpl := &x509.Certificate{
 		SerialNumber:          randSerial(),
 		Subject:               pkix.Name{CommonName: "managed-namespace-webhook"},
@@ -99,22 +165,31 @@ func GenerateSelfSigned(dnsNames []string, ips []net.IP, validity time.Duration)
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, ca.cert, &leafKey.PublicKey, ca.key)
 	if err != nil {
-		return nil, fmt.Errorf("creating serving certificate: %w", err)
+		return tls.Certificate{}, fmt.Errorf("creating serving certificate: %w", err)
 	}
+	return tls.Certificate{
+		Certificate: [][]byte{leafDER, ca.cert.Raw},
+		PrivateKey:  leafKey,
+	}, nil
+}
 
-	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
-	if caPEM == nil {
-		return nil, fmt.Errorf("encoding CA certificate to PEM")
+// GenerateSelfSigned creates a new self-signed CA (ECDSA P-256) and a serving
+// certificate valid for the given DNS names and IP addresses. The CA is not
+// persisted: use LoadOrCreateCA to keep a CA stable across manager restarts.
+func GenerateSelfSigned(dnsNames []string, ips []net.IP, validity time.Duration) (*Bundle, error) {
+	ca, err := GenerateCA(validity)
+	if err != nil {
+		return nil, err
 	}
-
+	leaf, err := ca.SignLeaf(dnsNames, ips, validity)
+	if err != nil {
+		return nil, err
+	}
 	return &Bundle{
-		CAPEM: caPEM,
-		Leaf: tls.Certificate{
-			Certificate: [][]byte{leafDER, caDER},
-			PrivateKey:  leafKey,
-		},
+		CAPEM:    ca.CertPEM(),
+		Leaf:     leaf,
 		DNSNames: append([]string(nil), dnsNames...),
 	}, nil
 }
@@ -122,36 +197,53 @@ func GenerateSelfSigned(dnsNames []string, ips []net.IP, validity time.Duration)
 // Holder atomically holds the current self-signed Bundle, allowing the served
 // certificate to be swapped without restarting the manager (the webhook TLS
 // configuration resolves the certificate through GetCertificate on every
-// handshake).
+// handshake). When constructed with a CA (NewHolder), that CA is used to sign
+// every serving certificate: the CA is stable for the lifetime of the Holder,
+// so the caBundle injected from it never changes. A nil CA makes the Holder
+// generate an ephemeral one on first use (previous behaviour).
 type Holder struct {
 	mu     sync.Mutex
+	ca     *CA
 	bundle *Bundle
 }
 
-// NewHolder returns an empty Holder.
-func NewHolder() *Holder {
-	return &Holder{}
+// NewHolder returns a Holder signing serving certificates with the given CA.
+// When ca is nil, the Holder generates an ephemeral CA on first use.
+func NewHolder(ca *CA) *Holder {
+	return &Holder{ca: ca}
 }
 
-// Ensure returns the current bundle, regenerating it (new CA and leaf) when the
-// requested DNS names are not all covered by the current certificate. Names
-// covered by the previous bundle are preserved so fallbacks (e.g. localhost)
-// survive regeneration.
+// Ensure returns the current bundle, signing a new serving leaf (covering the
+// union of previously covered and requested DNS names) when the requested names
+// are not all covered by the current certificate. The CA itself is generated
+// once (when nil) and never regenerated, so the CAPEM - and therefore the
+// injected caBundle - stays stable.
 func (h *Holder) Ensure(dnsNames []string, ips []net.IP, validity time.Duration) (*Bundle, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if h.ca == nil {
+		ca, err := GenerateCA(validity)
+		if err != nil {
+			return nil, err
+		}
+		h.ca = ca
+	}
 	if h.bundle != nil && covers(h.bundle.DNSNames, dnsNames) {
 		return h.bundle, nil
 	}
 	// Union of previously covered names and the requested ones.
 	names := unionNames(h.bundle, dnsNames)
-	bundle, err := GenerateSelfSigned(names, ips, validity)
+	leaf, err := h.ca.SignLeaf(names, ips, validity)
 	if err != nil {
 		return nil, err
 	}
-	h.bundle = bundle
-	return bundle, nil
+	h.bundle = &Bundle{
+		CAPEM:    h.ca.CertPEM(),
+		Leaf:     leaf,
+		DNSNames: names,
+	}
+	return h.bundle, nil
 }
 
 // Current returns the current bundle, or nil if none was generated yet.

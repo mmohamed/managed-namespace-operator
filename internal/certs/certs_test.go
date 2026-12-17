@@ -76,7 +76,7 @@ func TestGenerateSelfSigned(t *testing.T) {
 }
 
 func TestHolderEnsure(t *testing.T) {
-	holder := NewHolder()
+	holder := NewHolder(nil)
 
 	// First Ensure generates a bundle.
 	b1, err := holder.Ensure([]string{"a.svc"}, nil, time.Hour)
@@ -127,4 +127,131 @@ func TestHolderEnsure(t *testing.T) {
 
 func containsString(haystack []string, needle string) bool {
 	return slices.Contains(haystack, needle)
+}
+
+func TestLoadCARoundTrip(t *testing.T) {
+	ca, err := GenerateCA(time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	// The PEM round trip must yield a CA that signs serving certificates the
+	// API server can verify against the CA certificate.
+	reloaded, err := LoadCA(ca.CertPEM(), ca.KeyPEM())
+	if err != nil {
+		t.Fatalf("LoadCA: %v", err)
+	}
+	if string(reloaded.CertPEM()) != string(ca.CertPEM()) {
+		t.Errorf("reloaded CA certificate differs from the original")
+	}
+	leaf, err := reloaded.SignLeaf([]string{"webhook-service.operator-system.svc"}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("SignLeaf: %v", err)
+	}
+	leafCert, err := x509.ParseCertificate(leaf.Certificate[0])
+	if err != nil {
+		t.Fatalf("parsing leaf: %v", err)
+	}
+	pool := x509.NewCertPool()
+	caBlock, _ := pem.Decode(ca.CertPEM())
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parsing CA: %v", err)
+	}
+	pool.AddCert(caCert)
+	if _, err := leafCert.Verify(x509.VerifyOptions{
+		DNSName: "webhook-service.operator-system.svc",
+		Roots:   pool,
+	}); err != nil {
+		t.Errorf("leaf signed by the reloaded CA does not verify: %v", err)
+	}
+}
+
+func TestLoadCARejectsInvalidInput(t *testing.T) {
+	ca1, err := GenerateCA(time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+	ca2, err := GenerateCA(time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		certPEM []byte
+		keyPEM  []byte
+	}{
+		{"garbage", []byte("not pem"), []byte("not pem")},
+		{"missing key", ca1.CertPEM(), nil},
+		{"missing cert", nil, ca1.KeyPEM()},
+		{"mismatched key", ca1.CertPEM(), ca2.KeyPEM()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := LoadCA(tc.certPEM, tc.keyPEM); err == nil {
+				t.Errorf("LoadCA accepted invalid input")
+			}
+		})
+	}
+}
+
+func TestHolderStableCAAcrossRestarts(t *testing.T) {
+	// Simulate manager restarts: the CA is persisted once and reloaded by each
+	// new manager instance. Every instance must expose the same CAPEM (stable
+	// caBundle), even though each signs a fresh serving leaf.
+	ca, err := GenerateCA(time.Hour)
+	if err != nil {
+		t.Fatalf("GenerateCA: %v", err)
+	}
+
+	h1 := NewHolder(ca)
+	h2 := NewHolder(mustLoadCA(t, ca.CertPEM(), ca.KeyPEM()))
+	h3 := NewHolder(mustLoadCA(t, ca.CertPEM(), ca.KeyPEM()))
+
+	b1, err := h1.Ensure([]string{"a.svc"}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("h1 Ensure: %v", err)
+	}
+	b2, err := h2.Ensure([]string{"a.svc"}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("h2 Ensure: %v", err)
+	}
+	b3, err := h3.Ensure([]string{"a.svc"}, nil, time.Hour)
+	if err != nil {
+		t.Fatalf("h3 Ensure: %v", err)
+	}
+
+	if string(b1.CAPEM) != string(b2.CAPEM) || string(b2.CAPEM) != string(b3.CAPEM) {
+		t.Errorf("CAPEM differs across Holder instances backed by the same CA")
+	}
+	// Each instance signs its own leaf, but every leaf verifies against the CA.
+	pool := x509.NewCertPool()
+	caBlock, _ := pem.Decode(b1.CAPEM)
+	caCert, err := x509.ParseCertificate(caBlock.Bytes)
+	if err != nil {
+		t.Fatalf("parsing CA: %v", err)
+	}
+	pool.AddCert(caCert)
+	for i, b := range []*Bundle{b1, b2, b3} {
+		leaf, err := x509.ParseCertificate(b.Leaf.Certificate[0])
+		if err != nil {
+			t.Fatalf("parsing leaf %d: %v", i, err)
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			DNSName: "a.svc",
+			Roots:   pool,
+		}); err != nil {
+			t.Errorf("leaf %d does not verify against the stable CA: %v", i, err)
+		}
+	}
+}
+
+func mustLoadCA(t *testing.T, certPEM, keyPEM []byte) *CA {
+	t.Helper()
+	ca, err := LoadCA(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("LoadCA: %v", err)
+	}
+	return ca
 }
