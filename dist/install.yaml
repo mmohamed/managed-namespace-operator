@@ -430,6 +430,24 @@ rules:
   - patch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-webhook-ca-role
+  namespace: managed-namespace-system
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - create
+  - update
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
@@ -687,6 +705,23 @@ subjects:
   namespace: managed-namespace-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: kustomize
+    app.kubernetes.io/name: managed-namespace
+  name: managed-namespace-webhook-ca-rolebinding
+  namespace: managed-namespace-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: managed-namespace-webhook-ca-role
+subjects:
+- kind: ServiceAccount
+  name: managed-namespace-controller-manager
+  namespace: managed-namespace-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   labels:
@@ -787,7 +822,7 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.namespace
-        image: medinvention/managed-namespace:0.2.3
+        image: medinvention/managed-namespace:0.2.4
         livenessProbe:
           httpGet:
             path: /healthz
