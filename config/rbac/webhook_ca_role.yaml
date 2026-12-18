@@ -1,0 +1,19 @@
+# permissions for the manager to persist its self-signed webhook CA in a Secret,
+# so that the CA - and therefore the ValidatingWebhookConfiguration caBundle -
+# is stable across restarts. Scope: the operator's own namespace only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/name: managed-namespace
+    app.kubernetes.io/managed-by: kustomize
+  name: webhook-ca-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - create
+  - update

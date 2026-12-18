@@ -39,7 +39,7 @@ var _ = Describe("WebhookCABundleReconciler", func() {
 	)
 
 	BeforeEach(func() {
-		holder = certs.NewHolder()
+		holder = certs.NewHolder(nil)
 		reconciler = &WebhookCABundleReconciler{
 			Client: k8sClient,
 			Holder: holder,

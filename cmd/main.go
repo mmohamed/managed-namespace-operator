@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -29,6 +30,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -128,12 +130,42 @@ func main() {
 	} else if enableWebhooks {
 		// Self-signed mode: provide the serving certificate in-memory through
 		// GetCertificate (controller-runtime then skips its file-based
-		// certificate watcher). The caBundle injection is handled by
-		// WebhookCABundleReconciler once the manager is running.
-		selfSignedHolder = certs.NewHolder()
+		// certificate watcher).
+		//
+		// The CA is persisted in a Secret (managed-namespace-webhook-ca in the
+		// operator namespace) so that it is stable across manager restarts:
+		// the caBundle injected from it never changes, which removes the
+		// admission failure window ("remote error: tls: internal error") that
+		// used to appear at every restart, while the leader-gated
+		// WebhookCABundleReconciler generated the certificate lazily.
+		//
+		// The serving certificate and the caBundle are seeded eagerly here,
+		// before the webhook server starts listening: the first API server
+		// handshake then succeeds even before leader election completes.
+		bootstrapClient, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+		if err != nil {
+			setupLog.Error(err, "Failed to create bootstrap client")
+			os.Exit(1)
+		}
+		ca, err := certs.LoadOrCreateCA(context.Background(), bootstrapClient,
+			events.NamespaceFromEnv(), certs.DefaultCASecretName, certs.DefaultValidity)
+		if err != nil {
+			setupLog.Error(err, "Could not load or create the webhook CA Secret; "+
+				"falling back to an ephemeral self-signed CA (admission may briefly fail at every restart)")
+		}
+		selfSignedHolder = certs.NewHolder(ca)
 		webhookServerOptions.TLSOpts = append(webhookTLSOpts, selfSignedHolder.TLSOption())
 		setupLog.Info("No webhook certificates provided; using self-signed webhook mode " +
-			"(requires a single manager replica; use cert-manager for high availability)")
+			"(the CA is persisted in the " + certs.DefaultCASecretName + " Secret; use cert-manager for high availability)")
+		// Best effort: the webhookcabundle controller keeps the caBundle in
+		// sync once leader election completes.
+		if _, err := (&controller.WebhookCABundleReconciler{
+			Client: bootstrapClient,
+			Holder: selfSignedHolder,
+		}).Reconcile(context.Background(), ctrl.Request{}); err != nil {
+			setupLog.Error(err, "Could not pre-seed the webhook serving certificate and caBundle; "+
+				"the webhookcabundle controller will retry")
+		}
 	}
 
 	webhookServer := webhook.NewServer(webhookServerOptions)

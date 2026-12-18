@@ -189,12 +189,14 @@ The webhook server needs TLS certificates. Two modes are supported:
   safe in this mode.
 - **Self-signed** (chart default, no cert-manager required): when no certificate
   path is provided (`--webhook-cert-path` empty), the manager generates its own
-  ECDSA P-256 CA at startup, serves the webhook with it, and a dedicated
-  controller (`webhookcabundle`) injects the CA into the `caBundle` of its
-  `ValidatingWebhookConfiguration`. Admission works identically; the CA is
-  regenerated at every manager start. **Limitation**: run a single manager
-  replica in this mode (each replica would generate a different CA); use
-  cert-manager for high availability.
+  ECDSA P-256 CA on first start, persists it in the
+  `managed-namespace-webhook-ca` Secret (operator namespace), serves the webhook
+  with a leaf signed by that CA, and a dedicated controller (`webhookcabundle`)
+  keeps the `caBundle` of its `ValidatingWebhookConfiguration` in sync. The CA
+  is stable across restarts: admission never observes a `caBundle` mismatch
+  during an upgrade. Since every replica shares the same persisted CA, multiple
+  replicas behave consistently in this mode as well; use cert-manager if you
+  prefer managed certificates and rotation.
 
 ### Metrics
 The operator exports the following metrics on the controller-runtime metrics
