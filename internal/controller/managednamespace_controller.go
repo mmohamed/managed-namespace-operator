@@ -613,8 +613,22 @@ func (r *ManagedNamespaceReconciler) applyResource(ctx context.Context, managedN
 
 // callbackStateAnnotationKey returns the annotation key used to store the
 // fingerprint of a callback definition on the ManagedNamespace.
+//
+// The name segment of an annotation key (after the "/") must be a valid label
+// name: at most 63 characters. "callback-state-<configuration>-<index>" exceeds
+// that for long configuration names, which made the fingerprint patch rejected
+// by the API server and silently broke onlyOnChange (the callback fired on
+// every reconciliation). When the segment would overflow, the configuration
+// name is replaced by a short, stable sha256 digest so the key stays valid and
+// unique while short names keep their readable form.
 func callbackStateAnnotationKey(configurationName string, index int) string {
-	return fmt.Sprintf("%s-%s-%d", managedNamespaceCallbackStateAnnotation, configurationName, index)
+	const maxNameSegment = 63
+	segment := fmt.Sprintf("callback-state-%s-%d", configurationName, index)
+	if len(segment) > maxNameSegment {
+		sum := sha256.Sum256([]byte(configurationName))
+		segment = fmt.Sprintf("callback-state-%s-%d", hex.EncodeToString(sum[:])[:16], index)
+	}
+	return annotationPrefix + segment
 }
 
 // callbackFingerprint returns a stable fingerprint (sha256 hex) of a callback
