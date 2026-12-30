@@ -781,8 +781,11 @@ var blockedCallbackNetworks = mustParseCIDRs([]string{
 	"169.254.0.0/16",     // IPv4 link-local (AWS/GCP/Azure metadata 169.254.169.254)
 	"fe80::/10",          // IPv6 link-local
 	"fd00:ec2::254/128",  // AWS IMDSv6
+	"fd00:ec2::23/128",   // AWS EKS Pod Identity agent (IPv6)
+	"fd20:ce::254/128",   // GCP metadata (IPv6)
 	"168.63.129.16/32",   // Azure WireServer / platform metadata
 	"100.100.100.200/32", // Alibaba Cloud metadata
+	"192.0.0.192/32",     // Oracle Cloud metadata (legacy address)
 })
 
 // nat64WellKnownPrefix is the IPv6 NAT64 well-known prefix (RFC 6052). An

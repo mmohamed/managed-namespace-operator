@@ -35,6 +35,10 @@ func TestIsBlockedCallbackIP(t *testing.T) {
 		"169.254.169.254", "169.254.1.1", // cloud metadata / link-local
 		"fe80::1",                // IPv6 link-local
 		"fd00:ec2::254",          // AWS IMDSv6
+		"fd00:ec2::23",           // AWS EKS Pod Identity (IPv6)
+		"169.254.170.23",         // AWS EKS Pod Identity (IPv4)
+		"fd20:ce::254",           // GCP metadata (IPv6)
+		"192.0.0.192",            // Oracle metadata (legacy)
 		"168.63.129.16",          // Azure WireServer
 		"100.100.100.200",        // Alibaba metadata
 		"::ffff:169.254.169.254", // IPv4-mapped metadata
