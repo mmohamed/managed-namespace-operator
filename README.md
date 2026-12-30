@@ -195,8 +195,23 @@ The webhook server needs TLS certificates. Two modes are supported:
   keeps the `caBundle` of its `ValidatingWebhookConfiguration` in sync. The CA
   is stable across restarts: admission never observes a `caBundle` mismatch
   during an upgrade. Since every replica shares the same persisted CA, multiple
-  replicas behave consistently in this mode as well; use cert-manager if you
-  prefer managed certificates and rotation.
+  replicas behave consistently in this mode as well.
+
+  The self-signed CA is valid for **10 years and is not rotated automatically**.
+  To rotate it (expiry, or suspected leak of the Secret), stop the manager,
+  delete the Secret, then start the manager again: it generates a new CA and
+  updates the `caBundle`. `ManagedNamespaceConfiguration` writes are rejected
+  while the manager is stopped. Do not use a rolling restart: the old pod, still
+  the leader, would put its previous CA back until the new one takes over.
+
+  ```sh
+  kubectl -n managed-namespace-system scale deployment managed-namespace-controller-manager --replicas=0
+  kubectl -n managed-namespace-system wait --for=delete pod -l control-plane=controller-manager --timeout=60s
+  kubectl -n managed-namespace-system delete secret managed-namespace-webhook-ca
+  kubectl -n managed-namespace-system scale deployment managed-namespace-controller-manager --replicas=1
+  ```
+
+  Use cert-manager if you want managed certificates with automatic rotation.
 
 ### Metrics
 The operator exports the following metrics on the controller-runtime metrics
