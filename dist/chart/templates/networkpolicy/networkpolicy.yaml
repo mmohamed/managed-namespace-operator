@@ -1,13 +1,22 @@
 {{- if .Values.networkPolicy.enable }}
 # Protect the operator from user namespaces: deny ingress from the namespaces
-# managed by this operator.
+# managed by this operator, while keeping the control-plane channels reachable.
 #
 # The ManagedNamespace controller labels every namespace it creates with
 # managednamespace.operator.medinvention.io/user-namespace=true (keep this key
 # in sync with the controller constant managedNamespaceUserNamespaceLabel).
-# The rule below allows ingress from any namespace that does NOT carry that
-# label: user namespaces are blocked, while the API server (webhook calls),
-# kubelet probes and monitoring keep working.
+#
+# Rule A allows ingress from any namespace that does NOT carry that label
+# (user namespaces are blocked, monitoring/system namespaces keep working).
+# Rule B allows the webhook (9443) and health-probe (8081) ports: the API server
+# (admission calls) and the kubelet (probes) reach the pod from the node host
+# network or, on managed control planes (GKE, EKS, AKS), from outside the
+# cluster -- such sources have no namespace, so a namespaceSelector can never
+# match them. By default those two ports are allowed from any source (portable,
+# no hardcoded CIDR); set networkPolicy.controlPlaneCIDRs to restrict them to
+# the control-plane / node ranges of your environment (e.g. the GKE control
+# plane CIDR). The metrics port (8443) is never opened by rule B; it stays
+# restricted to rule A and protected by authn/authz.
 #
 # Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
 # Desktop and kindnet do not enforce NetworkPolicy: the policy is a no-op there.
@@ -26,9 +35,23 @@ spec:
   policyTypes:
   - Ingress
   ingress:
+  # Rule A: namespaces that are not user namespaces managed by this operator.
   - from:
     - namespaceSelector:
         matchExpressions:
         - key: managednamespace.operator.medinvention.io/user-namespace
           operator: DoesNotExist
+  # Rule B: webhook + health-probe ports for the API server and the kubelet.
+  - ports:
+    - protocol: TCP
+      port: {{ .Values.webhook.port }}
+    - protocol: TCP
+      port: 8081
+    {{- with .Values.networkPolicy.controlPlaneCIDRs }}
+    from:
+    {{- range . }}
+    - ipBlock:
+        cidr: {{ . | quote }}
+    {{- end }}
+    {{- end }}
 {{- end }}

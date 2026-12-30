@@ -210,15 +210,28 @@ endpoint (enabled via `--metrics-bind-address`):
 The Helm chart deploys (by default) a NetworkPolicy that protects the operator
 from the user namespaces it manages: the ManagedNamespace controller labels
 every namespace it creates with
-`managednamespace.operator.medinvention.io/user-namespace=true`, and the
-policy allows ingress to the operator's pods **only from namespaces that do
-not** carry that label. Pods running in user namespaces therefore cannot reach
-the validating webhook, the metrics or the health endpoints, while the API
-server (webhook calls), kubelet probes and monitoring keep working.
+`managednamespace.operator.medinvention.io/user-namespace=true`. The policy has
+two ingress rules:
 
-- Chart: `networkPolicy.enable` (default `true`); kustomize:
-  `config/network-policy/deny-user-namespace-ingress.yaml` (included in
-  `dist/install.yaml`)
+- **Rule A** allows ingress from any namespace that does **not** carry that
+  label, so pods in user namespaces cannot reach the operator, while monitoring
+  (Prometheus scraping the metrics port) and other system namespaces keep
+  working.
+- **Rule B** allows the webhook (`9443`) and health-probe (`8081`) ports. The
+  API server (admission webhook calls) and the kubelet (liveness/readiness
+  probes) reach the pod from the node host network or, on a managed control
+  plane (GKE, EKS, AKS), from outside the cluster — such sources have **no
+  namespace**, so a `namespaceSelector` can never match them. Scoping the
+  allowance by port keeps it portable across clusters without hardcoding any
+  control-plane or node CIDR. These two ports are not sensitive (admission
+  validation over TLS, health checks); the metrics port (`8443`) is never opened
+  by rule B and stays restricted to rule A plus its own authn/authz.
+
+- Chart: `networkPolicy.enable` (default `true`); set
+  `networkPolicy.controlPlaneCIDRs` to a list of CIDRs to restrict the webhook
+  and health ports to your control-plane / node ranges instead of allowing them
+  from any source (e.g. the GKE control plane CIDR). Kustomize:
+  `config/default/networkpolicy.yaml` (included in `dist/install.yaml`).
 - **Enforcement requires a CNI that implements NetworkPolicy** (Calico,
   Cilium, ...). Docker Desktop and kindnet do not enforce NetworkPolicy: the
   policy is created but has no effect on those clusters.

@@ -928,6 +928,11 @@ spec:
         matchExpressions:
         - key: managednamespace.operator.medinvention.io/user-namespace
           operator: DoesNotExist
+  - ports:
+    - port: 9443
+      protocol: TCP
+    - port: 8081
+      protocol: TCP
   podSelector: {}
   policyTypes:
   - Ingress

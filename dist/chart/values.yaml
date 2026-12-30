@@ -121,6 +121,14 @@ webhook:
 ## but has no effect there.
 networkPolicy:
   enable: true
+  # Restrict the webhook (9443) and health-probe (8081) ports to specific
+  # source ranges instead of allowing them from any source. Leave empty for the
+  # portable default (any source) -- required on most CNIs so the API server and
+  # kubelet can reach the pod. Set to your control-plane / node CIDRs to tighten,
+  # e.g. the GKE control plane CIDR:
+  #   controlPlaneCIDRs:
+  #     - 172.16.0.0/28
+  controlPlaneCIDRs: []
 
 ## Cert-manager integration for TLS certificates.
 ## Required for webhook certificates and metrics endpoint certificates.
