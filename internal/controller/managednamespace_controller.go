@@ -23,9 +23,9 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -351,7 +351,7 @@ func (r *ManagedNamespaceReconciler) updateStatus(ctx context.Context, name type
 	meta.RemoveStatusCondition(&managedNamespace.Status.Conditions, typeDegradedManagedNamespace)
 	managedNamespace.Status.ObservedGeneration = managedNamespace.Generation
 	managedNamespace.Status.LastSyncTime = metav1.Now()
-	managedNamespace.Status.ResourcesReady = ptrTo(resourcesReady)
+	managedNamespace.Status.ResourcesReady = new(resourcesReady)
 	return r.Status().Update(ctx, &managedNamespace)
 }
 
@@ -879,11 +879,6 @@ func (r *ManagedNamespaceReconciler) callbackTransport() *http.Transport {
 		return r.CallbackTransport
 	}
 	return sharedCallbackTransport
-}
-
-// ptrTo is a small helper to take a pointer on an int32 value.
-func ptrTo(v int32) *int32 {
-	return &v
 }
 
 // SetupWithManager sets up the controller with the Manager.
