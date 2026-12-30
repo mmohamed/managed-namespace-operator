@@ -30,10 +30,16 @@ import (
 func TestIsBlockedCallbackIP(t *testing.T) {
 	blocked := []string{
 		"127.0.0.1", "127.1.2.3", // IPv4 loopback
-		"::1",                            // IPv6 loopback
+		"0.0.0.0",   // IPv4 "this host" (reaches loopback)
+		"::", "::1", // IPv6 unspecified / loopback
 		"169.254.169.254", "169.254.1.1", // cloud metadata / link-local
-		"fe80::1",       // IPv6 link-local
-		"fd00:ec2::254", // AWS IMDSv6
+		"fe80::1",                // IPv6 link-local
+		"fd00:ec2::254",          // AWS IMDSv6
+		"168.63.129.16",          // Azure WireServer
+		"100.100.100.200",        // Alibaba metadata
+		"::ffff:169.254.169.254", // IPv4-mapped metadata
+		"64:ff9b::a9fe:a9fe",     // NAT64-mapped 169.254.169.254
+		"64:ff9b::7f00:1",        // NAT64-mapped 127.0.0.1
 	}
 	for _, address := range blocked {
 		if !isBlockedCallbackIP(net.ParseIP(address)) {
@@ -44,6 +50,7 @@ func TestIsBlockedCallbackIP(t *testing.T) {
 		"8.8.8.8", "10.0.0.1", "192.168.1.1", "172.16.0.1",
 		"10.96.0.10", // cluster Service CIDR must stay reachable
 		"2001:4860:4860::8888",
+		"64:ff9b::808:808", // NAT64-mapped 8.8.8.8 (external) stays allowed
 	}
 	for _, address := range allowed {
 		if isBlockedCallbackIP(net.ParseIP(address)) {

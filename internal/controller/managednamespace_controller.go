@@ -760,12 +760,30 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 // those is a deployment concern (egress NetworkPolicy on the operator
 // namespace).
 var blockedCallbackNetworks = mustParseCIDRs([]string{
-	"127.0.0.0/8",       // IPv4 loopback
-	"::1/128",           // IPv6 loopback
-	"169.254.0.0/16",    // IPv4 link-local (cloud metadata)
-	"fe80::/10",         // IPv6 link-local
-	"fd00:ec2::254/128", // AWS IMDSv6
+	"0.0.0.0/8",          // IPv4 "this host" (0.0.0.0 reaches loopback on Linux)
+	"127.0.0.0/8",        // IPv4 loopback
+	"::/128",             // IPv6 unspecified
+	"::1/128",            // IPv6 loopback
+	"169.254.0.0/16",     // IPv4 link-local (AWS/GCP/Azure metadata 169.254.169.254)
+	"fe80::/10",          // IPv6 link-local
+	"fd00:ec2::254/128",  // AWS IMDSv6
+	"168.63.129.16/32",   // Azure WireServer / platform metadata
+	"100.100.100.200/32", // Alibaba Cloud metadata
 })
+
+// nat64WellKnownPrefix is the IPv6 NAT64 well-known prefix (RFC 6052). An
+// address inside it embeds an IPv4 address in its last 4 bytes, so a blocked
+// IPv4 destination (loopback, link-local metadata, ...) can be reached through
+// its NAT64 form (e.g. 64:ff9b::a9fe:a9fe == 169.254.169.254). isBlockedCallbackIP
+// re-checks the embedded IPv4 against the blocklist; external IPv4 reached via
+// NAT64 stays allowed.
+var nat64WellKnownPrefix = func() *net.IPNet {
+	_, n, err := net.ParseCIDR("64:ff9b::/96")
+	if err != nil {
+		panic(err)
+	}
+	return n
+}()
 
 func mustParseCIDRs(cidrs []string) []*net.IPNet {
 	nets := make([]*net.IPNet, 0, len(cidrs))
@@ -779,11 +797,25 @@ func mustParseCIDRs(cidrs []string) []*net.IPNet {
 	return nets
 }
 
-// isBlockedCallbackIP reports whether an IP belongs to a blocked range.
+// isBlockedCallbackIP reports whether an IP belongs to a blocked range. It also
+// catches blocked IPv4 destinations reached through the NAT64 well-known prefix
+// (the embedded IPv4 is re-checked against the blocklist). IPv4-mapped IPv6
+// addresses (::ffff:a.b.c.d) are already handled by net.IPNet.Contains.
 func isBlockedCallbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
 	for _, n := range blockedCallbackNetworks {
 		if n.Contains(ip) {
 			return true
+		}
+	}
+	if ip16 := ip.To16(); ip16 != nil && nat64WellKnownPrefix.Contains(ip16) {
+		embedded := net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
+		for _, n := range blockedCallbackNetworks {
+			if n.Contains(embedded) {
+				return true
+			}
 		}
 	}
 	return false
