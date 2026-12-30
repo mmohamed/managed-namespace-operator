@@ -85,22 +85,11 @@ func (r *ManagedNamespaceConfigurationReconciler) reconcile(ctx context.Context,
 	if errs := validation.ValidateConfiguration(managedNamespaceConfiguration.Spec); len(errs) > 0 {
 		log.Error(validation.ToAggregate(errs), "Invalid ManagedNamespaceConfiguration", "name", req.NamespacedName)
 
-		// Suspend the invalid configuration first so the ManagedNamespace
-		// controller stops applying it, then record the status. Suspending
-		// first and re-fetching before the status write avoids a
-		// resourceVersion conflict between the spec patch and the status
-		// update, which previously could leave an invalid configuration
-		// un-suspended (e.g. a configuration that became invalid only after an
-		// operator upgrade that tightened the validation rules).
-		if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
-			log.Error(specErr, "Failed to suspend invalid ManagedNamespaceConfiguration")
-			return specErr
-		}
-		// re-fetch to pick up the new resourceVersion before the status write
-		if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
-			log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
-			return err
-		}
+		// Record the status first, then suspend. A suspended configuration is
+		// skipped by later reconciliations, so suspending first would lose the
+		// Degraded condition for good if the status write failed. The merge
+		// patch carries no resourceVersion: it cannot conflict with the status
+		// update, and when it fails the whole branch is retried.
 
 		// Update status condition to reflect the error. Following Kubernetes
 		// API conventions, a problem-type condition is True when present.
@@ -119,6 +108,12 @@ func (r *ManagedNamespaceConfigurationReconciler) reconcile(ctx context.Context,
 		if statusErr := r.Status().Update(ctx, &managedNamespaceConfiguration); statusErr != nil {
 			log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status")
 			return statusErr
+		}
+		// The validating webhook admits this patch although the configuration is
+		// invalid, because it only suspends it (see ValidateUpdate).
+		if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
+			log.Error(specErr, "Failed to suspend invalid ManagedNamespaceConfiguration")
+			return specErr
 		}
 		return nil
 	}
