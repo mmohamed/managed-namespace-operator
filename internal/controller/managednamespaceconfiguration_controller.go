@@ -85,6 +85,23 @@ func (r *ManagedNamespaceConfigurationReconciler) reconcile(ctx context.Context,
 	if errs := validation.ValidateConfiguration(managedNamespaceConfiguration.Spec); len(errs) > 0 {
 		log.Error(validation.ToAggregate(errs), "Invalid ManagedNamespaceConfiguration", "name", req.NamespacedName)
 
+		// Suspend the invalid configuration first so the ManagedNamespace
+		// controller stops applying it, then record the status. Suspending
+		// first and re-fetching before the status write avoids a
+		// resourceVersion conflict between the spec patch and the status
+		// update, which previously could leave an invalid configuration
+		// un-suspended (e.g. a configuration that became invalid only after an
+		// operator upgrade that tightened the validation rules).
+		if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
+			log.Error(specErr, "Failed to suspend invalid ManagedNamespaceConfiguration")
+			return specErr
+		}
+		// re-fetch to pick up the new resourceVersion before the status write
+		if err := r.Get(ctx, req.NamespacedName, &managedNamespaceConfiguration); err != nil {
+			log.Error(err, "Failed to re-fetch ManagedNamespaceConfiguration")
+			return err
+		}
+
 		// Update status condition to reflect the error. Following Kubernetes
 		// API conventions, a problem-type condition is True when present.
 		meta.SetStatusCondition(&managedNamespaceConfiguration.Status.Conditions, metav1.Condition{
@@ -93,15 +110,15 @@ func (r *ManagedNamespaceConfigurationReconciler) reconcile(ctx context.Context,
 			Reason:  "ReconciliationError",
 			Message: fmt.Sprintf("Invalid ManagedNamespaceConfiguration %s resources, check logs", req.NamespacedName),
 		})
+		// A configuration that became invalid may still carry a stale Available
+		// condition from a previous valid generation: remove it so the status
+		// is not self-contradictory (Available=True alongside Degraded=True).
+		meta.RemoveStatusCondition(&managedNamespaceConfiguration.Status.Conditions, typeAvailableManagedNamespaceConfiguration)
 		managedNamespaceConfiguration.Status.ObservedGeneration = managedNamespaceConfiguration.Generation
 		managedNamespaceConfiguration.Status.LastSyncTime = metav1.Now()
 		if statusErr := r.Status().Update(ctx, &managedNamespaceConfiguration); statusErr != nil {
 			log.Error(statusErr, "Failed to update ManagedNamespaceConfiguration status")
 			return statusErr
-		}
-		if specErr := r.Patch(ctx, &managedNamespaceConfiguration, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"suspended": true}}`))); specErr != nil {
-			log.Error(specErr, "Failed to update ManagedNamespaceConfiguration suspension status")
-			return specErr
 		}
 		return nil
 	}
