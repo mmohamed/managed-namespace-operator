@@ -229,7 +229,7 @@ every namespace it creates with
 two ingress rules:
 
 - **Rule A** allows ingress from any namespace that does **not** carry that
-  label, so pods in user namespaces cannot reach the operator, while monitoring
+  label, while pods in user namespaces only get what rule B opens. Monitoring
   (Prometheus scraping the metrics port) and other system namespaces keep
   working.
 - **Rule B** allows the webhook (`9443`) and health-probe (`8081`) ports. The
@@ -248,8 +248,9 @@ two ingress rules:
   from any source (e.g. the GKE control plane CIDR). Kustomize:
   `config/default/networkpolicy.yaml` (included in `dist/install.yaml`).
 - **Enforcement requires a CNI that implements NetworkPolicy** (Calico,
-  Cilium, ...). Docker Desktop and kindnet do not enforce NetworkPolicy: the
-  policy is created but has no effect on those clusters.
+  Cilium, recent kindnet, ...). On a cluster whose CNI does not enforce it
+  (e.g. Docker Desktop, or kind before v0.24), the policy is created but has no
+  effect.
 - Why no egress policy: NetworkPolicy is allow-list based. A policy denying
   egress to the operator namespace from user namespaces would have to allow
   *everything else*, including internet and API-server traffic — on an

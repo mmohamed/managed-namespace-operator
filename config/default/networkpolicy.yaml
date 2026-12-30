@@ -20,8 +20,9 @@
 #      port (8443) stays restricted to rule A and is additionally protected by
 #      authn/authz.
 #
-# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
-# Desktop and kindnet do not enforce NetworkPolicy: the policy is a no-op there.
+# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, recent kindnet,
+# ...). Where the CNI does not (e.g. Docker Desktop, or kind before v0.24), the
+# policy is a no-op.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -12,7 +12,7 @@ collection.
 ```
 test/live/
 ├── README.md                  ← this file
-├── run-tests.sh               ← automated runner (48 assertions)
+├── run-tests.sh               ← automated runner (49 assertions)
 ├── fixtures/                  ← test YAML (one file per scenario)
 │   ├── callback-sink.yaml     ← test HTTP server (counter/flaky/timeout)
 │   ├── metrics-reader-binding.yaml
@@ -81,13 +81,14 @@ Non-zero exit code if a scenario fails; PASS/FAIL summary at the end of the run.
 | 7 | **ignoreOnError**: a resource whose kind does not exist in the cluster is absorbed — MN stays `Available`, no `Degraded`, `resourcesReady` counts applied resources only, valid sibling resource applied, `Warning ResourceIgnored` event recorded in the operator namespace |
 | 8 | **Deletion**: finalizer → Namespace deleted ; managed resources GC'd via ownerReferences |
 | 9 | **Metrics**: `managednamespace_reconcile_total`, `managednamespace_callbacks_total` exposed (port-forward + SA token) |
-| 10 | **Network isolation**: the `deny-user-namespace-ingress` NetworkPolicy is deployed with the expected allow-list semantics (`namespaceSelector` `DoesNotExist` on the `user-namespace` label) ; namespaces created by the controller carry that label |
+| 10 | **Network isolation**: the `deny-user-namespace-ingress` NetworkPolicy is deployed with the expected allow-list semantics (`namespaceSelector` `DoesNotExist` on the `user-namespace` label) ; the webhook and health ports, and only those, are open to the API server and the kubelet ; namespaces created by the controller carry that label |
 
-> **Note (phase 10)**: enforcement of NetworkPolicy depends on the CNI. Docker
-> Desktop and kindnet (kind's default CNI) do **not** enforce NetworkPolicy, so
-> this phase verifies the policy object structurally. On a cluster running an
-> enforcing CNI (Calico, Cilium, ...), pods in user namespaces are blocked from
-> reaching the operator's webhook/metrics/health endpoints.
+> **Note (phase 10)**: enforcement of NetworkPolicy depends on the CNI (Docker
+> Desktop and kind before v0.24 do **not** enforce it), so this phase verifies
+> the policy object structurally. On a cluster running an enforcing CNI (Calico,
+> Cilium, recent kindnet, ...), pods in user namespaces are blocked from reaching
+> the operator's metrics endpoint. The webhook and health ports stay open to any
+> source unless `networkPolicy.controlPlaneCIDRs` is set.
 
 ## Behaviors observed during live tests (good to know)
 

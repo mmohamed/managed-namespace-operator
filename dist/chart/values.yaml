@@ -111,14 +111,14 @@ webhook:
 ## When enabled, a NetworkPolicy denies ingress to the operator's pods from
 ## the namespaces managed by this operator: the controller labels every
 ## namespace it creates with managednamespace.operator.medinvention.io/user-namespace=true,
-## and the policy allows ingress only from namespaces that do NOT carry that
-## label. Pods running in user namespaces can therefore not reach the
-## webhook, metrics or health endpoints, while the API server (webhook
-## calls), kubelet probes and monitoring keep working.
+## and the policy allows ingress from namespaces that do NOT carry that label
+## (monitoring keeps working). The webhook and health-probe ports are also open
+## to any source by default, so the API server and the kubelet can reach them;
+## the metrics port is never open to user namespaces.
 ##
-## Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
-## Desktop and kindnet do not enforce NetworkPolicy: the policy is created
-## but has no effect there.
+## Requires a CNI that enforces NetworkPolicy (Calico, Cilium, recent kindnet,
+## ...). Where the CNI does not (e.g. Docker Desktop, or kind before v0.24), the
+## policy is created but has no effect.
 networkPolicy:
   enable: true
   # Restrict the webhook (9443) and health-probe (8081) ports to specific
