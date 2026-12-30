@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"errors"
 	"fmt"
 	"maps"
@@ -699,16 +700,24 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		}
 	}
 	// init http client
-	// The callback client uses a transport that refuses destinations resolving
-	// to reserved ranges (SSRF protection: cloud metadata, loopback,
-	// link-local). r.CallbackTransport can replace it (tests).
+	// The callback client uses a shared transport that refuses destinations
+	// resolving to reserved ranges (SSRF protection: cloud metadata, loopback,
+	// link-local). The transport is reused across callbacks so idle connections
+	// are pooled and reclaimed (IdleConnTimeout) instead of leaking one
+	// transport - and its connections - per call. r.CallbackTransport can
+	// replace it (tests).
 	transport := r.callbackTransport()
 	if len(callback.CACert) > 0 {
+		// A per-callback CA must not mutate the shared transport (data race,
+		// and it would leak the CA to other callbacks): clone it, scope the
+		// custom roots to this request and drop its connections afterwards.
+		transport = transport.Clone()
 		caCertPool := x509.NewCertPool()
 		caCertPool.AppendCertsFromPEM([]byte(callback.CACert))
 		transport.TLSClientConfig = &tls.Config{
 			RootCAs: caCertPool,
 		}
+		defer transport.CloseIdleConnections()
 	}
 	callbaclClient := &http.Client{Timeout: timeout, Transport: transport}
 	// build request
@@ -731,6 +740,9 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		return err
 	}
 	defer func() {
+		// Drain the body before closing so the connection can be returned to
+		// the pool and reused (keep-alive) instead of being discarded.
+		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 	}()
 	// check status code
@@ -800,17 +812,27 @@ func callbackDialContext(ctx context.Context, network, address string) (net.Conn
 	return dialer.DialContext(ctx, network, address)
 }
 
-// callbackTransport returns the HTTP transport used for callbacks: the
-// SSRF-filtered default, or the injected r.CallbackTransport.
+// sharedCallbackTransport is the default HTTP transport used for callbacks. It
+// is built once and reused across every callback so idle connections are
+// pooled and reclaimed after IdleConnTimeout, instead of leaking one transport
+// (and its connections/goroutines) per callback. Its DialContext refuses
+// destinations resolving to reserved ranges (SSRF protection).
+var sharedCallbackTransport = &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	DialContext:         callbackDialContext,
+	TLSHandshakeTimeout: 10 * time.Second,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 2,
+	IdleConnTimeout:     90 * time.Second,
+}
+
+// callbackTransport returns the HTTP transport used for callbacks: the shared
+// SSRF-filtered transport, or the injected r.CallbackTransport (tests).
 func (r *ManagedNamespaceReconciler) callbackTransport() *http.Transport {
 	if r.CallbackTransport != nil {
 		return r.CallbackTransport
 	}
-	return &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         callbackDialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
+	return sharedCallbackTransport
 }
 
 // ptrTo is a small helper to take a pointer on an int32 value.
