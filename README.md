@@ -195,8 +195,23 @@ The webhook server needs TLS certificates. Two modes are supported:
   keeps the `caBundle` of its `ValidatingWebhookConfiguration` in sync. The CA
   is stable across restarts: admission never observes a `caBundle` mismatch
   during an upgrade. Since every replica shares the same persisted CA, multiple
-  replicas behave consistently in this mode as well; use cert-manager if you
-  prefer managed certificates and rotation.
+  replicas behave consistently in this mode as well.
+
+  The self-signed CA is valid for **10 years and is not rotated automatically**.
+  To rotate it (expiry, or suspected leak of the Secret), stop the manager,
+  delete the Secret, then start the manager again: it generates a new CA and
+  updates the `caBundle`. `ManagedNamespaceConfiguration` writes are rejected
+  while the manager is stopped. Do not use a rolling restart: the old pod, still
+  the leader, would put its previous CA back until the new one takes over.
+
+  ```sh
+  kubectl -n managed-namespace-system scale deployment managed-namespace-controller-manager --replicas=0
+  kubectl -n managed-namespace-system wait --for=delete pod -l control-plane=controller-manager --timeout=60s
+  kubectl -n managed-namespace-system delete secret managed-namespace-webhook-ca
+  kubectl -n managed-namespace-system scale deployment managed-namespace-controller-manager --replicas=1
+  ```
+
+  Use cert-manager if you want managed certificates with automatic rotation.
 
 ### Metrics
 The operator exports the following metrics on the controller-runtime metrics
@@ -210,18 +225,32 @@ endpoint (enabled via `--metrics-bind-address`):
 The Helm chart deploys (by default) a NetworkPolicy that protects the operator
 from the user namespaces it manages: the ManagedNamespace controller labels
 every namespace it creates with
-`managednamespace.operator.medinvention.io/user-namespace=true`, and the
-policy allows ingress to the operator's pods **only from namespaces that do
-not** carry that label. Pods running in user namespaces therefore cannot reach
-the validating webhook, the metrics or the health endpoints, while the API
-server (webhook calls), kubelet probes and monitoring keep working.
+`managednamespace.operator.medinvention.io/user-namespace=true`. The policy has
+two ingress rules:
 
-- Chart: `networkPolicy.enable` (default `true`); kustomize:
-  `config/network-policy/deny-user-namespace-ingress.yaml` (included in
-  `dist/install.yaml`)
+- **Rule A** allows ingress from any namespace that does **not** carry that
+  label, while pods in user namespaces only get what rule B opens. Monitoring
+  (Prometheus scraping the metrics port) and other system namespaces keep
+  working.
+- **Rule B** allows the webhook (`9443`) and health-probe (`8081`) ports. The
+  API server (admission webhook calls) and the kubelet (liveness/readiness
+  probes) reach the pod from the node host network or, on a managed control
+  plane (GKE, EKS, AKS), from outside the cluster — such sources have **no
+  namespace**, so a `namespaceSelector` can never match them. Scoping the
+  allowance by port keeps it portable across clusters without hardcoding any
+  control-plane or node CIDR. These two ports are not sensitive (admission
+  validation over TLS, health checks); the metrics port (`8443`) is never opened
+  by rule B and stays restricted to rule A plus its own authn/authz.
+
+- Chart: `networkPolicy.enable` (default `true`); set
+  `networkPolicy.controlPlaneCIDRs` to a list of CIDRs to restrict the webhook
+  and health ports to your control-plane / node ranges instead of allowing them
+  from any source (e.g. the GKE control plane CIDR). Kustomize:
+  `config/default/networkpolicy.yaml` (included in `dist/install.yaml`).
 - **Enforcement requires a CNI that implements NetworkPolicy** (Calico,
-  Cilium, ...). Docker Desktop and kindnet do not enforce NetworkPolicy: the
-  policy is created but has no effect on those clusters.
+  Cilium, recent kindnet, ...). On a cluster whose CNI does not enforce it
+  (e.g. Docker Desktop, or kind before v0.24), the policy is created but has no
+  effect.
 - Why no egress policy: NetworkPolicy is allow-list based. A policy denying
   egress to the operator namespace from user namespaces would have to allow
   *everything else*, including internet and API-server traffic — on an

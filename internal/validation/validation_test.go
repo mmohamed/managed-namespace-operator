@@ -41,13 +41,11 @@ func validSpec() operatorv1alpha1.ManagedNamespaceConfigurationSpec {
 			{
 				URI:     "https://example.com/hook?target=__TARGET__",
 				Method:  "POST",
-				Retries: int32Ptr(3),
+				Retries: new(int32(3)),
 			},
 		},
 	}
 }
-
-func int32Ptr(v int32) *int32 { return &v }
 
 func TestPSSLevelRank(t *testing.T) {
 	if PSSLevelRank("privileged") >= PSSLevelRank("baseline") {
@@ -131,7 +129,7 @@ func TestValidateConfigurationInvalidCACert(t *testing.T) {
 
 func TestValidateConfigurationNegativeRetries(t *testing.T) {
 	spec := validSpec()
-	spec.Callbacks[0].Retries = int32Ptr(-1)
+	spec.Callbacks[0].Retries = new(int32(-1))
 	if len(ValidateConfiguration(spec)) == 0 {
 		t.Errorf("expected error for negative retries")
 	}
@@ -177,11 +175,11 @@ func TestValidateConfigurationCallbackTimeoutCapped(t *testing.T) {
 
 func TestValidateConfigurationCallbackRetriesCapped(t *testing.T) {
 	spec := validSpec()
-	spec.Callbacks[0].Retries = int32Ptr(MaxCallbackRetries)
+	spec.Callbacks[0].Retries = new(int32(MaxCallbackRetries))
 	if len(ValidateConfiguration(spec)) != 0 {
 		t.Errorf("expected no error at the retries cap")
 	}
-	spec.Callbacks[0].Retries = int32Ptr(MaxCallbackRetries + 1)
+	spec.Callbacks[0].Retries = new(int32(MaxCallbackRetries + 1))
 	if len(ValidateConfiguration(spec)) == 0 {
 		t.Errorf("expected error above the retries cap")
 	}

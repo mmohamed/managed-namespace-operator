@@ -42,7 +42,9 @@ import (
 
 // DefaultValidity is the lifetime of generated certificates. The CA is persisted
 // (LoadOrCreateCA) and reused across manager restarts, so a long validity
-// simply avoids expiry on long-running clusters.
+// simply avoids expiry on long-running clusters. It is a deliberate trade-off:
+// the persisted CA is never rotated automatically. The README describes the
+// manual rotation; cert-manager is the option for automatic rotation.
 const DefaultValidity = 10 * 365 * 24 * time.Hour
 
 // Bundle is a self-signed CA with the serving certificate it issued.

@@ -2,13 +2,27 @@
 #
 # The ManagedNamespace controller labels every namespace it creates with
 # managednamespace.operator.medinvention.io/user-namespace=true. This policy
-# allows ingress to the operator's pods only from namespaces that do NOT carry
-# that label: pods running in user namespaces cannot reach the webhook, metrics
-# or health endpoints, while the API server (webhook calls), kubelet probes and
-# monitoring keep working.
+# denies ingress to the operator's pods from namespaces carrying that label,
+# while keeping the control-plane channels reachable on every CNI/topology.
 #
-# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, ...). Docker
-# Desktop and kindnet do not enforce NetworkPolicy: the policy is a no-op there.
+# Two ingress rules (OR-ed):
+#   A. Allow all ingress from namespaces that are NOT user namespaces managed
+#      by this operator (covers Prometheus scraping the metrics port and other
+#      system namespaces).
+#   B. Allow the webhook (9443) and health-probe (8081) ports from ANY source.
+#      The API server (admission webhook calls) and the kubelet (liveness /
+#      readiness probes) reach the pod from the node host network or, on managed
+#      control planes (GKE, EKS, AKS), from outside the cluster: such sources
+#      have no namespace, so a namespaceSelector can never match them. Scoping
+#      the allowance by port keeps it portable without hardcoding any
+#      environment-specific control-plane / node CIDR. These two ports are not
+#      sensitive (admission validation over TLS, and health checks); the metrics
+#      port (8443) stays restricted to rule A and is additionally protected by
+#      authn/authz.
+#
+# Requires a CNI that enforces NetworkPolicy (Calico, Cilium, recent kindnet,
+# ...). Where the CNI does not (e.g. Docker Desktop, or kind before v0.24), the
+# policy is a no-op.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -21,11 +35,19 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Allow ingress from any namespace that is not a user namespace managed by
-    # this operator. Keep this label key in sync with the controller constant
-    # managedNamespaceUserNamespaceLabel.
+    # Rule A: allow ingress from any namespace that is not a user namespace
+    # managed by this operator. Keep this label key in sync with the controller
+    # constant managedNamespaceUserNamespaceLabel.
     - from:
       - namespaceSelector:
           matchExpressions:
           - key: managednamespace.operator.medinvention.io/user-namespace
             operator: DoesNotExist
+    # Rule B: allow the webhook and health-probe ports from any source so the
+    # API server and the kubelet can always reach the pod (host-network / managed
+    # control-plane traffic carries no namespace label).
+    - ports:
+      - protocol: TCP
+        port: 9443
+      - protocol: TCP
+        port: 8081

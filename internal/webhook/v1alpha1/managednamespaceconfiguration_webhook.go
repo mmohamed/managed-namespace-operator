@@ -19,6 +19,7 @@ package v1alpha1
 import (
 	"context"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	ctrl "sigs.k8s.io/controller-runtime"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -69,8 +70,28 @@ func (v *ManagedNamespaceConfigurationCustomValidator) ValidateCreate(_ context.
 func (v *ManagedNamespaceConfigurationCustomValidator) ValidateUpdate(_ context.Context, oldObj, newObj *operatorv1alpha1.ManagedNamespaceConfiguration) (admission.Warnings, error) {
 	managednamespaceconfigurationlog.Info("Validation for ManagedNamespaceConfiguration upon update", "name", newObj.GetName())
 
+	// A configuration admitted by an older operator can violate rules that were
+	// tightened since. It must still be possible to suspend it, otherwise this
+	// webhook would reject the controller's own auto-suspension.
+	if onlySuspends(oldObj, newObj) {
+		return nil, nil
+	}
+
 	return admission.Warnings(validation.DangerousResourceWarnings(newObj.Spec)),
 		validation.ToAggregate(validation.ValidateConfiguration(newObj.Spec))
+}
+
+// onlySuspends reports whether an update leaves the configuration suspended
+// without changing anything else in its spec. Such an update is safe whatever
+// the content is: a suspended configuration is never applied, and resuming it
+// or editing its content goes through the full validation.
+func onlySuspends(oldObj, newObj *operatorv1alpha1.ManagedNamespaceConfiguration) bool {
+	if !newObj.Spec.Suspended {
+		return false
+	}
+	expected := oldObj.Spec.DeepCopy()
+	expected.Suspended = true
+	return equality.Semantic.DeepEqual(*expected, newObj.Spec)
 }
 
 // ValidateDelete implements webhook.CustomValidator so a webhook will be registered for the type ManagedNamespaceConfiguration.

@@ -61,6 +61,17 @@ jobs:
           # ...and it must disappear when the feature is explicitly disabled.
           ! helm template test ./dist/chart --set networkPolicy.enable=false | grep -q "kind: NetworkPolicy"
 
+      - name: Check the NetworkPolicy keeps the API server and the kubelet allowed
+        run: |
+          # Rule B: the webhook and health ports, and only those, are open to
+          # any source by default...
+          policy="helm template test ./dist/chart --show-only templates/networkpolicy/networkpolicy.yaml"
+          test "$($policy | yq -o=json -I=0 '.spec.ingress[1]')" = \
+            '{"ports":[{"protocol":"TCP","port":9443},{"protocol":"TCP","port":8081}]}'
+          # ...and restricted to controlPlaneCIDRs when it is set.
+          test "$($policy --set 'networkPolicy.controlPlaneCIDRs={172.16.0.0/28,10.0.0.0/24}' \
+            | yq -o=json -I=0 '[.spec.ingress[1].from[].ipBlock.cidr]')" = '["172.16.0.0/28","10.0.0.0/24"]'
+
       - name: Install cert-manager via Helm (wait for readiness)
         run: |
           helm repo add jetstack https://charts.jetstack.io

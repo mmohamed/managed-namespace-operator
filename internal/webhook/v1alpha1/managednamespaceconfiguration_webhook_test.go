@@ -133,6 +133,34 @@ var _ = Describe("ManagedNamespaceConfiguration Webhook", func() {
 			Expect(err).To(HaveOccurred())
 		})
 
+		It("Should let an invalid configuration be suspended, but not edited or resumed", func() {
+			invalid := operatorv1alpha1.ManagedNamespaceConfigurationSpec{
+				PSS: operatorv1alpha1.PSSConfiguration{Enforce: "rootless"},
+			}
+			oldObj.Spec = *invalid.DeepCopy()
+			obj.Spec = *invalid.DeepCopy()
+
+			By("suspending it without any other change")
+			obj.Spec.Suspended = true
+			_, err := validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("updating its metadata while it stays suspended")
+			oldObj.Spec.Suspended = true
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("changing its content while it is suspended")
+			obj.Spec.PSS.Audit = "not-a-level"
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+
+			By("resuming it while it is still invalid")
+			obj.Spec = *invalid.DeepCopy()
+			_, err = validator.ValidateUpdate(ctx, oldObj, obj)
+			Expect(err).To(HaveOccurred())
+		})
+
 		It("Should allow deletion", func() {
 			_, err := validator.ValidateDelete(ctx, obj)
 			Expect(err).NotTo(HaveOccurred())

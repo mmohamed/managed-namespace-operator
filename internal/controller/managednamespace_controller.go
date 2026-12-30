@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -350,7 +351,7 @@ func (r *ManagedNamespaceReconciler) updateStatus(ctx context.Context, name type
 	meta.RemoveStatusCondition(&managedNamespace.Status.Conditions, typeDegradedManagedNamespace)
 	managedNamespace.Status.ObservedGeneration = managedNamespace.Generation
 	managedNamespace.Status.LastSyncTime = metav1.Now()
-	managedNamespace.Status.ResourcesReady = ptrTo(resourcesReady)
+	managedNamespace.Status.ResourcesReady = new(resourcesReady)
 	return r.Status().Update(ctx, &managedNamespace)
 }
 
@@ -612,8 +613,22 @@ func (r *ManagedNamespaceReconciler) applyResource(ctx context.Context, managedN
 
 // callbackStateAnnotationKey returns the annotation key used to store the
 // fingerprint of a callback definition on the ManagedNamespace.
+//
+// The name segment of an annotation key (after the "/") must be a valid label
+// name: at most 63 characters. "callback-state-<configuration>-<index>" exceeds
+// that for long configuration names, which made the fingerprint patch rejected
+// by the API server and silently broke onlyOnChange (the callback fired on
+// every reconciliation). When the segment would overflow, the configuration
+// name is replaced by a short, stable sha256 digest so the key stays valid and
+// unique while short names keep their readable form.
 func callbackStateAnnotationKey(configurationName string, index int) string {
-	return fmt.Sprintf("%s-%s-%d", managedNamespaceCallbackStateAnnotation, configurationName, index)
+	const maxNameSegment = 63
+	segment := fmt.Sprintf("callback-state-%s-%d", configurationName, index)
+	if len(segment) > maxNameSegment {
+		sum := sha256.Sum256([]byte(configurationName))
+		segment = fmt.Sprintf("callback-state-%s-%d", hex.EncodeToString(sum[:])[:16], index)
+	}
+	return annotationPrefix + segment
 }
 
 // callbackFingerprint returns a stable fingerprint (sha256 hex) of a callback
@@ -699,16 +714,24 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		}
 	}
 	// init http client
-	// The callback client uses a transport that refuses destinations resolving
-	// to reserved ranges (SSRF protection: cloud metadata, loopback,
-	// link-local). r.CallbackTransport can replace it (tests).
+	// The callback client uses a shared transport that refuses destinations
+	// resolving to reserved ranges (SSRF protection: cloud metadata, loopback,
+	// link-local). The transport is reused across callbacks so idle connections
+	// are pooled and reclaimed (IdleConnTimeout) instead of leaking one
+	// transport - and its connections - per call. r.CallbackTransport can
+	// replace it (tests).
 	transport := r.callbackTransport()
 	if len(callback.CACert) > 0 {
+		// A per-callback CA must not mutate the shared transport (data race,
+		// and it would leak the CA to other callbacks): clone it, scope the
+		// custom roots to this request and drop its connections afterwards.
+		transport = transport.Clone()
 		caCertPool := x509.NewCertPool()
 		caCertPool.AppendCertsFromPEM([]byte(callback.CACert))
 		transport.TLSClientConfig = &tls.Config{
 			RootCAs: caCertPool,
 		}
+		defer transport.CloseIdleConnections()
 	}
 	callbaclClient := &http.Client{Timeout: timeout, Transport: transport}
 	// build request
@@ -731,6 +754,9 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 		return err
 	}
 	defer func() {
+		// Drain the body before closing so the connection can be returned to
+		// the pool and reused (keep-alive) instead of being discarded.
+		_, _ = io.Copy(io.Discard, response.Body)
 		_ = response.Body.Close()
 	}()
 	// check status code
@@ -748,12 +774,33 @@ func (r *ManagedNamespaceReconciler) doCallbackRequest(ctx context.Context, call
 // those is a deployment concern (egress NetworkPolicy on the operator
 // namespace).
 var blockedCallbackNetworks = mustParseCIDRs([]string{
-	"127.0.0.0/8",       // IPv4 loopback
-	"::1/128",           // IPv6 loopback
-	"169.254.0.0/16",    // IPv4 link-local (cloud metadata)
-	"fe80::/10",         // IPv6 link-local
-	"fd00:ec2::254/128", // AWS IMDSv6
+	"0.0.0.0/8",          // IPv4 "this host" (0.0.0.0 reaches loopback on Linux)
+	"127.0.0.0/8",        // IPv4 loopback
+	"::/128",             // IPv6 unspecified
+	"::1/128",            // IPv6 loopback
+	"169.254.0.0/16",     // IPv4 link-local (AWS/GCP/Azure metadata 169.254.169.254)
+	"fe80::/10",          // IPv6 link-local
+	"fd00:ec2::254/128",  // AWS IMDSv6
+	"fd00:ec2::23/128",   // AWS EKS Pod Identity agent (IPv6)
+	"fd20:ce::254/128",   // GCP metadata (IPv6)
+	"168.63.129.16/32",   // Azure WireServer / platform metadata
+	"100.100.100.200/32", // Alibaba Cloud metadata
+	"192.0.0.192/32",     // Oracle Cloud metadata (legacy address)
 })
+
+// nat64WellKnownPrefix is the IPv6 NAT64 well-known prefix (RFC 6052). An
+// address inside it embeds an IPv4 address in its last 4 bytes, so a blocked
+// IPv4 destination (loopback, link-local metadata, ...) can be reached through
+// its NAT64 form (e.g. 64:ff9b::a9fe:a9fe == 169.254.169.254). isBlockedCallbackIP
+// re-checks the embedded IPv4 against the blocklist; external IPv4 reached via
+// NAT64 stays allowed.
+var nat64WellKnownPrefix = func() *net.IPNet {
+	_, n, err := net.ParseCIDR("64:ff9b::/96")
+	if err != nil {
+		panic(err)
+	}
+	return n
+}()
 
 func mustParseCIDRs(cidrs []string) []*net.IPNet {
 	nets := make([]*net.IPNet, 0, len(cidrs))
@@ -767,11 +814,25 @@ func mustParseCIDRs(cidrs []string) []*net.IPNet {
 	return nets
 }
 
-// isBlockedCallbackIP reports whether an IP belongs to a blocked range.
+// isBlockedCallbackIP reports whether an IP belongs to a blocked range. It also
+// catches blocked IPv4 destinations reached through the NAT64 well-known prefix
+// (the embedded IPv4 is re-checked against the blocklist). IPv4-mapped IPv6
+// addresses (::ffff:a.b.c.d) are already handled by net.IPNet.Contains.
 func isBlockedCallbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
 	for _, n := range blockedCallbackNetworks {
 		if n.Contains(ip) {
 			return true
+		}
+	}
+	if ip16 := ip.To16(); ip16 != nil && nat64WellKnownPrefix.Contains(ip16) {
+		embedded := net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
+		for _, n := range blockedCallbackNetworks {
+			if n.Contains(embedded) {
+				return true
+			}
 		}
 	}
 	return false
@@ -800,22 +861,27 @@ func callbackDialContext(ctx context.Context, network, address string) (net.Conn
 	return dialer.DialContext(ctx, network, address)
 }
 
-// callbackTransport returns the HTTP transport used for callbacks: the
-// SSRF-filtered default, or the injected r.CallbackTransport.
+// sharedCallbackTransport is the default HTTP transport used for callbacks. It
+// is built once and reused across every callback so idle connections are
+// pooled and reclaimed after IdleConnTimeout, instead of leaking one transport
+// (and its connections/goroutines) per callback. Its DialContext refuses
+// destinations resolving to reserved ranges (SSRF protection).
+var sharedCallbackTransport = &http.Transport{
+	Proxy:               http.ProxyFromEnvironment,
+	DialContext:         callbackDialContext,
+	TLSHandshakeTimeout: 10 * time.Second,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 2,
+	IdleConnTimeout:     90 * time.Second,
+}
+
+// callbackTransport returns the HTTP transport used for callbacks: the shared
+// SSRF-filtered transport, or the injected r.CallbackTransport (tests).
 func (r *ManagedNamespaceReconciler) callbackTransport() *http.Transport {
 	if r.CallbackTransport != nil {
 		return r.CallbackTransport
 	}
-	return &http.Transport{
-		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         callbackDialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
-}
-
-// ptrTo is a small helper to take a pointer on an int32 value.
-func ptrTo(v int32) *int32 {
-	return &v
+	return sharedCallbackTransport
 }
 
 // SetupWithManager sets up the controller with the Manager.

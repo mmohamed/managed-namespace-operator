@@ -405,7 +405,7 @@ phase_networkpolicy() {
   section "Phase 10: network isolation (NetworkPolicy)"
   # Structural check: the chart deploys a NetworkPolicy (networkPolicy.enable,
   # default true) denying ingress from user namespaces. Enforcement depends on
-  # the CNI: docker-desktop and kindnet do not enforce NetworkPolicy, so this
+  # the CNI (Docker Desktop and kind before v0.24 do not enforce it), so this
   # phase verifies the policy object itself, not the enforcement.
   local np="managed-namespace-deny-user-namespace-ingress"
   if "${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" >/dev/null 2>&1; then
@@ -420,8 +420,7 @@ phase_networkpolicy() {
   echo "$ptypes" | grep -qw "Ingress" && pass "policyTypes includes Ingress" || fail "policyTypes includes Ingress (got '${ptypes}')"
 
   # allow-list semantics: ingress is allowed from namespaces that do NOT carry
-  # the user-namespace label (user namespaces are denied, everything else --
-  # API server webhook calls, probes, monitoring -- is kept)
+  # the user-namespace label (monitoring and system namespaces are kept)
   local key operator
   key="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].key}' 2>/dev/null)"
   operator="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchExpressions[0].operator}' 2>/dev/null)"
@@ -430,6 +429,12 @@ phase_networkpolicy() {
   else
     fail "ingress allow-list: namespaces without the user-namespace label (key='${key}' operator='${operator}')"
   fi
+
+  # the API server and the kubelet have no namespace: the webhook and health
+  # ports need their own rule, which must never open the metrics port
+  local ports
+  ports="$("${KUBECTL[@]}" -n "${OPERATOR_NS}" get networkpolicy "$np" -o jsonpath='{.spec.ingress[1].ports[*].port}' 2>/dev/null)"
+  [ "$ports" = "9443 8081" ] && pass "webhook and health ports reachable by the API server and the kubelet" || fail "webhook and health ports reachable by the API server and the kubelet (got '${ports}')"
 
   # the controller must label the namespaces it creates: the policy selector
   # relies on it. Create a throwaway ManagedNamespace and check its namespace.
